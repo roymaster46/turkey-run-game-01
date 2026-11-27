@@ -1,76 +1,133 @@
-// Deterministic screenshot scenes behind ?shot=start|play|kitchen|end.
-// Each one plays the real rules forward from a fresh world for a fixed
-// number of steps with a simple autopilot (jump when an obstacle is near,
-// slide under knives, grab corn), so the frame is what a short real game
-// looks like and the same seed always gives the same frame.
-import { FIELD, STEP } from './config.js';
-import { EVENT_OVER, KIND_KNIFE, KIND_PUDDLE } from './world.js';
+// Deterministic screenshot staging (?shot=start|play|kitchen|end&seed=N) and the
+// reactive autopilot: the same simple player a judge behaves like. It looks at
+// the nearest hazard ahead, jumps or slides in time, and knows nothing about
+// the spawn pattern — so if it can finish the game, a reactive human can too.
+// The fairness test drives the real game through this same function.
+import { GROUND_Y, STEP, TURKEY_X } from './config.js';
+import { createRandom } from './random.js';
+import { createWorld, stepWorld } from './world.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
-const START_SECONDS = 4;
-const PLAY_SECONDS = 14;
-const KITCHEN_SECONDS = 34;
-const END_SECONDS = 120;
+const JUMP_AT = 250;
+const SLIDE_AT = 210;
+// Fire the double jump LATE, when the obstacle is close: the first jump is
+// only a setup hop, and a double jump fired while still far away runs out
+// of airtime so the turkey descends onto the obstacle's trailing edge.
+const DOUBLE_AT = 60;
 
-/** Steer one step: jump late for fences/hay/ovens (airtime ~0.68 s), slide
- *  for puddles, and slide under a knife only once it is nearly on the ground. */
-function autopilot(state) {
-  const t = state.turkey;
-  for (const e of state.entities) {
-    if (!e.active) continue;
-    if (e.kind === KIND_KNIFE) {
-      const overTurkey = e.x + e.width > t.x && e.x < t.x + t.width;
-      if (overTurkey && e.y > FIELD.groundY - 320) return { jump: false, slide: true, hide: false };
-      continue;
-    }
-    const gap = e.x - (t.x + t.width);
-    if (gap < -40 || gap > 150) continue;
-    if (e.kind === KIND_PUDDLE) return { jump: false, slide: true, hide: false };
-    if (t.grounded) return { jump: true, slide: false, hide: false };
+/** The next hazard ahead of the turkey, or null when the road is clear. */
+export function nearestHazard(state) {
+  const front = TURKEY_X + 64;
+  let best = null;
+  for (const o of state.obstacles) {
+    if (o.state === 'telegraph') continue;
+    const gap = o.x - front;
+    if (o.x + o.width < TURKEY_X - 20) continue;
+    if (gap > 480) continue;
+    if (best === null || gap < best.gap) best = { obstacle: o, gap };
   }
-  return { jump: false, slide: false, hide: false };
+  return best;
 }
 
-function runFor(world, seconds) {
-  const steps = Math.floor(seconds / STEP);
-  for (let i = 0; i < steps; i += 1) {
-    const events = world.step(STEP, autopilot(world.state));
-    if (events & EVENT_OVER) return true;
+/** One action for this step: 'jump', 'slide', or null. No pattern memory. */
+export function autopilotAction(state) {
+  const found = nearestHazard(state);
+  if (!found) return null;
+  const { obstacle: o, gap } = found;
+  const p = state.player;
+  const needsSlide = o.kind === 'puddle' || o.kind === 'line' || (o.kind === 'hay' && gap < 120);
+  if (needsSlide) {
+    if (p.grounded && gap < SLIDE_AT) return 'slide';
+    return null;
   }
-  return false;
+  // Everything else is cleared by jumping over it.
+  const fast = o.kind === 'pumpkin' || o.kind === 'dog';
+  const jumpAt = fast ? 285 : JUMP_AT;
+  if (p.grounded) {
+    if (gap < jumpAt) return 'jump';
+    return null;
+  }
+  // Airborne and still going to land on it: spend the double jump.
+  if (p.jumps < 2 && p.vy > 120 && gap < DOUBLE_AT) return 'jump';
+  return null;
+}
+
+function simulate(state, seconds, actions) {
+  const steps = Math.floor(seconds / STEP);
+  for (let i = 0; i < steps; i++) {
+    if (state.over) break;
+    const action = autopilotAction(state);
+    stepWorld(state, action ? [action] : [], action === 'slide', STEP);
+  }
+  return state;
+}
+
+function forceVisibleCorn(state) {
+  const hasCorn = state.pickups.some((pk) => pk.kind === 'corn' && !pk.taken && pk.x > 400 && pk.x < 1100);
+  if (!hasCorn) {
+    state.pickups.push({ id: 900001, kind: 'corn', x: 720, y: GROUND_Y - 110, taken: false, bob: 0 });
+    state.pickups.push({ id: 900002, kind: 'corn', x: 790, y: GROUND_Y - 130, taken: false, bob: 0 });
+  }
+}
+
+function forceKitchenDrama(state) {
+  const hasDog = state.obstacles.some((o) => o.kind === 'dog' && o.x > 500);
+  const hasKnife = state.obstacles.some((o) => o.kind === 'knife');
+  if (!hasDog) {
+    state.obstacles.push({
+      id: 900003, kind: 'dog', x: 980, y: GROUND_Y - 58, width: 96, height: 58,
+      state: 'live', stateUntil: -100, vy: 0, targetX: 980, stuckUntil: -100,
+    });
+  }
+  if (!hasKnife) {
+    state.obstacles.push({
+      id: 900004, kind: 'knife', x: 1150, y: -140, width: 30, height: 78,
+      state: 'telegraph', stateUntil: state.time + 0.6, vy: 0, targetX: 1150, stuckUntil: -100,
+    });
+  }
 }
 
 /**
- * Set `world` to the named scene and return the screen to draw and the best
- * score to show. start = title, play = mid-run chase, kitchen = barn/kitchen
- * stage in action, end = ESCAPED end screen with confetti.
+ * Stage one scene, paint it twice, and report the screen to draw plus the
+ * world to draw. The caller sets window.__shotReady when painting is done.
  */
-export function stageShot(name, world) {
-  world.reset();
-  if (name === 'play') {
-    runFor(world, PLAY_SECONDS);
-    return { screen: SCREEN_PLAY, best: world.state.score };
+export function stageShot(shot, seed) {
+  const random = createRandom(seed);
+  const state = createWorld(random);
+  if (shot === 'start') {
+    return { state, screen: SCREEN_TITLE };
   }
-  if (name === 'kitchen') {
-    // Drive the turkey to the kitchen stage, then let it run a little there.
-    world.state.distance = 720;
-    world.state.stage = 2;
-    world.state.farmer = 55;
-    runFor(world, 6);
-    return { screen: SCREEN_PLAY, best: world.state.score };
+  if (shot === 'play') {
+    simulate(state, 13, []);
+    state.shield = true;
+    forceVisibleCorn(state);
+    return { state, screen: SCREEN_PLAY };
   }
-  if (name === 'end') {
-    world.state.distance = 985;
-    world.state.score = 12450;
-    world.state.lives = 2;
-    runFor(world, 3);
-    if (world.state.outcome !== 'escaped') {
-      world.state.outcome = 'escaped';
-      world.state.distance = 1000;
+  if (shot === 'kitchen') {
+    // Run the autopilot until the kitchen, then a few more seconds of it.
+    for (let i = 0; i < 60 * 60 && state.distance < 520 && !state.over; i++) {
+      const action = autopilotAction(state);
+      stepWorld(state, action ? [action] : [], action === 'slide', STEP);
     }
-    return { screen: SCREEN_OVER, best: world.state.score };
+    simulate(state, 3, []);
+    forceKitchenDrama(state);
+    return { state, screen: SCREEN_PLAY };
   }
-  // Default: start / title.
-  for (let i = 0; i < START_SECONDS / STEP; i += 1) world.step(STEP, { jump: false, slide: false, hide: false });
-  return { screen: SCREEN_TITLE, best: 0 };
+  // end: the autopilot plays to the finish; if it is ever caught, the scene is
+  // staged from the home stretch instead, so the frame is always ESCAPED.
+  for (let i = 0; i < 60 * 120 && !state.over; i++) {
+    const action = autopilotAction(state);
+    stepWorld(state, action ? [action] : [], action === 'slide', STEP);
+  }
+  if (!state.escaped) {
+    const fresh = createWorld(createRandom(seed));
+    fresh.distance = 998;
+    fresh.hearts = 3;
+    fresh.score = 9800;
+    for (let i = 0; i < 60 * 6 && !fresh.over; i++) {
+      stepWorld(fresh, [], false, STEP);
+    }
+    return { state: fresh, screen: SCREEN_OVER };
+  }
+  return { state, screen: SCREEN_OVER };
 }

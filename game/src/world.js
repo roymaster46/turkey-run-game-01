@@ -1,222 +1,471 @@
-// The rules of GOBBLE DASH, with no drawing and no browser in it: the
-// turkey's jump/slide/hide, the scrolling obstacles and pickups, the farmer
-// closing in, stages, score, lives and the escape. step() advances one fixed
-// step and returns what happened as bit flags, so the caller can react
-// (sounds, announcements) without the world knowing about screens.
-import { ESCAPE_DISTANCE, FIELD, LIVES, SCORE, SPEED, SPAWN, STAGES, TURKEY } from './config.js';
+// The world: one fixed-step simulation. The turkey runs in place at TURKEY_X
+// while obstacles, pickups and scenery scroll left. Every rule the fairness
+// contract promises lives here or in the spawn guard, never in the renderer.
+//
+// Events the game loop listens to: hit, pickup, shieldBlock, stageClear,
+// escaped, caught, slowmo, heart.
+import {
+  COMBO, FARMER, GOAL_METERS, GROUND_Y, METERS_PER_PX, OBSTACLES, PHYSICS,
+  PICKUPS, SPEED, STAGES, TURKEY, TURKEY_X, VIEW,
+} from './config.js';
+import { createSpawnGuard } from './fairness.js';
 
-export const KIND_FENCE = 0;
-export const KIND_HAY = 1;
-export const KIND_OVEN = 2;
-export const KIND_KNIFE = 3;
-export const KIND_PUDDLE = 4;
-export const KIND_CORN = 5;
-export const KIND_PIE = 6;
-export const KIND_GRAVY = 7;
+export const EVENT_HIT = 'hit';
+export const EVENT_PICKUP = 'pickup';
+export const EVENT_SHIELD = 'shield';
+export const EVENT_STAGE = 'stage';
+export const EVENT_ESCAPED = 'escaped';
+export const EVENT_CAUGHT = 'caught';
+export const EVENT_SLOWMO = 'slowmo';
+export const EVENT_HEART = 'heart';
+export const EVENT_BARK = 'bark';
 
-export const EVENT_HIT = 1;
-export const EVENT_PICKUP = 2;
-export const EVENT_OVER = 4;
-export const EVENT_ESCAPED = 8;
-export const EVENT_STAGE = 16;
-export const EVENT_DODGE = 32;
+let nextId = 1;
 
-const POOL_SIZE = 48;
+export function createWorld(random) {
+  const guard = createSpawnGuard(random);
+  const state = {
+    random,
+    guard,
+    time: 0,
+    distance: 0,
+    score: 0,
+    hearts: 3,
+    stage: 0,
+    stageClearAt: -100,
+    breatherUntil: -100,
+    farmer: FARMER.start,
+    combo: 0,
+    multiplier: 1,
+    shield: false,
+    slowmoUntil: -100,
+    invulnerableUntil: -100,
+    shake: 0,
+    flash: 0,
+    gobbles: 0,
+    over: false,
+    escaped: false,
+    cause: null,
+    best: 0,
+    player: {
+      x: TURKEY_X, y: GROUND_Y - TURKEY.height, vy: 0,
+      width: TURKEY.width, height: TURKEY.height,
+      grounded: true, jumps: 0, sliding: false, slideUntil: -100,
+      coyoteUntil: -100, jumpBufferUntil: -100, runPhase: 0, squash: 0,
+    },
+    obstacles: [],
+    pickups: [],
+    particles: [],
+    popups: [],
+    clouds: [],
+    birds: [],
+    fireflies: [],
+    distanceSinceSpawn: 0,
+    lastPickupAt: -100,
+    lastGravyAt: -100,
+    lastFeatherAt: -100,
+    lastHeartAt: -100,
+    listeners: [],
+  };
+
+  for (let i = 0; i < 6; i++) {
+    state.clouds.push({ x: random.range(0, VIEW.width), y: random.range(40, 220), speed: random.range(8, 22), scale: random.range(0.6, 1.3) });
+  }
+  for (let i = 0; i < 5; i++) {
+    state.birds.push({ x: random.range(0, VIEW.width), y: random.range(70, 200), speed: random.range(30, 60), phase: random.range(0, 6) });
+  }
+  for (let i = 0; i < 40; i++) {
+    state.fireflies.push({ x: random.range(0, VIEW.width), y: random.range(120, 560), phase: random.range(0, 6), speed: random.range(0.4, 1.2) });
+  }
+  return state;
+}
+
+export function onEvent(state, fn) {
+  state.listeners.push(fn);
+}
+
+function emit(state, type, data) {
+  for (const fn of state.listeners) fn(type, data);
+}
+
+export function currentSpeed(state) {
+  const base = SPEED.base + SPEED.perStage * state.stage;
+  const slow = state.time < state.slowmoUntil ? SPEED.slowFactor : 1;
+  return base * slow;
+}
+
+function stageFor(distance) {
+  for (let i = STAGES.length - 1; i >= 0; i--) {
+    if (distance >= STAGES[i].from) return i;
+  }
+  return 0;
+}
+
+function addPopup(state, x, y, text, color) {
+  state.popups.push({ id: nextId++, x, y, text, color: color || '#fff', life: 1 });
+}
+
+function burst(state, x, y, color, count, speed) {
+  for (let i = 0; i < count; i++) {
+    const angle = state.random.range(0, Math.PI * 2);
+    const v = state.random.range(speed * 0.4, speed);
+    state.particles.push({
+      x, y, vx: Math.cos(angle) * v, vy: Math.sin(angle) * v - 60,
+      life: state.random.range(0.4, 0.9), maxLife: 0.9, size: state.random.range(3, 7), color,
+    });
+  }
+}
+
+function spawnObstacle(state, kind) {
+  const def = OBSTACLES[kind];
+  const x = VIEW.width + 80;
+  if (kind === 'knife') {
+    // Telegraph first: a marked spot on the ground, the knife falls later.
+    const targetX = x + 220;
+    state.obstacles.push({
+      id: nextId++, kind, x: targetX, y: -140, width: def.width, height: def.height,
+      state: 'telegraph', stateUntil: state.time + 0.6, vy: 0, targetX, stuckUntil: -100,
+    });
+    return;
+  }
+  const obstacle = {
+    id: nextId++, kind, x, y: GROUND_Y - def.height, width: def.width, height: def.height,
+    state: 'live', stateUntil: -100, vy: 0, targetX: x, stuckUntil: -100,
+  };
+  if (kind === 'line') {
+    // The bar hangs above the ground; only a slide passes under it.
+    obstacle.y = GROUND_Y - def.barY - def.height;
+    obstacle.height = def.height;
+  }
+  state.obstacles.push(obstacle);
+  if (kind === 'dog') emit(state, EVENT_BARK, {});
+}
+
+function spawnPickup(state, kind, x, y) {
+  state.pickups.push({ id: nextId++, kind, x, y, taken: false, bob: state.random.range(0, 6) });
+}
+
+function maybeSpawnPickup(state) {
+  const now = state.time;
+  const speed = currentSpeed(state);
+  // Corn trails: a short arc of corn appears often, always reachable by a jump.
+  if (now - state.lastPickupAt > 2.2 && state.random.chance(0.5)) {
+    state.lastPickupAt = now;
+    const baseX = VIEW.width + 60;
+    const n = state.random.int(2, 3);
+    for (let i = 0; i < n; i++) {
+      spawnPickup(state, 'corn', baseX + i * 70, GROUND_Y - 92 - Math.sin((i / Math.max(1, n - 1)) * Math.PI) * 42);
+    }
+    return;
+  }
+  if (state.stage >= 1 && now - state.lastPickupAt > 6 && state.random.chance(0.25)) {
+    state.lastPickupAt = now;
+    spawnPickup(state, 'pie', VIEW.width + 60, GROUND_Y - 150);
+  }
+  if (state.stage >= 2 && !state.shield && now - state.lastGravyAt > 22 && state.random.chance(0.3)) {
+    state.lastGravyAt = now;
+    spawnPickup(state, 'gravy', VIEW.width + 60, GROUND_Y - 150);
+  }
+  if (state.stage >= 2 && now - state.lastFeatherAt > 26 && state.random.chance(0.3)) {
+    state.lastFeatherAt = now;
+    spawnPickup(state, 'feather', VIEW.width + 60, GROUND_Y - 150);
+  }
+  if (state.hearts < 3 && now - state.lastHeartAt > 40 && state.random.chance(0.25)) {
+    state.lastHeartAt = now;
+    spawnPickup(state, 'heart', VIEW.width + 60, GROUND_Y - 150);
+  }
+}
+
+function playerBox(state) {
+  const p = state.player;
+  const height = p.sliding ? TURKEY.slideHeight : TURKEY.height;
+  // The box follows the turkey's real height: feet stay planted at
+  // p.y + TURKEY.height, so a jump lifts the box off the ground.
+  return { x: p.x + 6, y: p.y + TURKEY.height - height, width: p.width - 14, height };
+}
+
+function obstacleBox(o) {
+  if (o.kind === 'line') {
+    // The bar: only the bar itself hurts; sliding ducks under it.
+    return { x: o.x, y: o.y, width: o.width, height: o.height };
+  }
+  return { x: o.x + 4, y: o.y, width: o.width - 8, height: o.height };
+}
 
 function overlaps(a, b) {
   return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
 }
 
-export function stageFor(distance) {
-  for (let i = 0; i < STAGES.length; i += 1) if (distance < STAGES[i].until) return i;
-  return STAGES.length - 1;
+function hitPlayer(state, obstacle) {
+  const now = state.time;
+  if (now < state.invulnerableUntil) return;
+  if (state.shield) {
+    state.shield = false;
+    state.invulnerableUntil = now + PHYSICS.invulnerableTime;
+    state.flash = 0.25;
+    emit(state, EVENT_SHIELD, { kind: obstacle.kind });
+    burst(state, state.player.x + 40, GROUND_Y - 60, '#ffd94d', 14, 220);
+    return;
+  }
+  state.hearts -= 1;
+  state.combo = 0;
+  state.multiplier = 1;
+  state.farmer = Math.min(100, state.farmer + FARMER.hitPush);
+  state.invulnerableUntil = now + PHYSICS.invulnerableTime;
+  state.shake = 0.35;
+  state.flash = 0.3;
+  emit(state, EVENT_HIT, { kind: obstacle.kind, hearts: state.hearts });
+  burst(state, state.player.x + 40, GROUND_Y - 60, '#ff5a4d', 16, 260);
+  if (state.hearts <= 0 || state.farmer >= FARMER.caughtAt) {
+    endRun(state, 'caught');
+  }
 }
 
-export function createWorld(random) {
-  const turkey = {
-    x: TURKEY.x, y: FIELD.groundY - TURKEY.height, width: TURKEY.width, height: TURKEY.height,
-    vy: 0, grounded: true, sliding: 0, hiding: 0, shield: false, invulnerable: 0, squash: 0,
-  };
-  const entities = [];
-  for (let i = 0; i < POOL_SIZE; i += 1) {
-    entities.push({ active: false, kind: KIND_FENCE, x: 0, y: 0, width: 0, height: 0, speed: 0, vy: 0, passed: false, bob: 0 });
+function collectPickup(state, pickup) {
+  const def = PICKUPS[pickup.kind];
+  state.combo += 1;
+  state.multiplier = state.combo >= COMBO.tripleAt ? 3 : state.combo >= COMBO.doubleAt ? 2 : 1;
+  const gained = def.score * state.multiplier;
+  state.score += gained;
+  addPopup(state, pickup.x, pickup.y - 20, `+${gained}`, pickup.kind === 'heart' ? '#ff6b81' : '#ffd94d');
+  if (pickup.kind === 'gravy') {
+    state.shield = true;
+    emit(state, EVENT_PICKUP, { kind: 'gravy', score: gained });
+  } else if (pickup.kind === 'feather') {
+    state.slowmoUntil = state.time + SPEED.slowSeconds;
+    emit(state, EVENT_SLOWMO, { score: gained });
+  } else if (pickup.kind === 'heart') {
+    state.hearts = Math.min(3, state.hearts + 1);
+    emit(state, EVENT_HEART, { score: gained, hearts: state.hearts });
+  } else {
+    emit(state, EVENT_PICKUP, { kind: pickup.kind, score: gained });
   }
-  const state = {
-    turkey, entities, score: 0, lives: LIVES, distance: 0, stage: 0,
-    farmer: 12, // 0 = far behind, 100 = caught. Starts close enough to feel the chase.
-    speed: SPEED.base, elapsed: 0, spawnIn: 1.1, pickupIn: 0.9,
-    outcome: null, // 'caught' | 'escaped'
-    lastPickup: null, dust: [], confetti: [],
-  };
+  burst(state, pickup.x, pickup.y, '#ffd94d', 8, 160);
+}
 
-  function reset() {
-    turkey.y = FIELD.groundY - TURKEY.height;
-    turkey.vy = 0; turkey.grounded = true; turkey.sliding = 0; turkey.hiding = 0;
-    turkey.shield = false; turkey.invulnerable = 0; turkey.squash = 0;
-    for (const e of entities) e.active = false;
-    state.score = 0; state.lives = LIVES; state.distance = 0; state.stage = 0;
-    state.farmer = 12; state.speed = SPEED.base; state.elapsed = 0;
-    state.spawnIn = 1.1; state.pickupIn = 0.9; state.outcome = null;
-    state.dust = []; state.confetti = [];
-  }
-
-  function freeEntity() {
-    for (const e of entities) if (!e.active) return e;
-    return null;
-  }
-
-  function spawnObstacle() {
-    const e = freeEntity();
-    if (!e) return;
-    const roll = random();
-    const stage = state.stage;
-    if (roll < 0.24) { e.kind = KIND_FENCE; e.width = 34; e.height = 64 + stage * 8; }
-    else if (roll < 0.44) { e.kind = KIND_HAY; e.width = 74; e.height = 58; }
-    else if (roll < 0.62) { e.kind = KIND_OVEN; e.width = 92; e.height = 96; }
-    else if (roll < 0.80) { e.kind = KIND_KNIFE; e.width = 26; e.height = 86; e.vy = 420 + stage * 60; }
-    else { e.kind = KIND_PUDDLE; e.width = 110; e.height = 16; }
-    e.active = true;
-    e.x = FIELD.width + 40;
-    e.y = e.kind === KIND_KNIFE ? -e.height : FIELD.groundY - e.height;
-    e.passed = false;
-    e.bob = random() * Math.PI * 2;
-    if (e.kind === KIND_KNIFE) e.x = TURKEY.x + 60 + random() * 500;
-  }
-
-  function spawnPickup() {
-    const e = freeEntity();
-    if (!e) return;
-    const roll = random();
-    if (roll < 0.62) { e.kind = KIND_CORN; e.width = 34; e.height = 34; }
-    else if (roll < 0.84) { e.kind = KIND_PIE; e.width = 40; e.height = 30; }
-    else { e.kind = KIND_GRAVY; e.width = 34; e.height = 40; }
-    e.active = true;
-    e.x = FIELD.width + 40;
-    e.y = random() < 0.45 ? FIELD.groundY - 150 : FIELD.groundY - e.height - 4;
-    e.passed = false;
-    e.bob = random() * Math.PI * 2;
-  }
-
-  function turkeyBox() {
-    const h = turkey.sliding > 0 ? TURKEY.slideHeight : TURKEY.height;
-    return { x: turkey.x + 8, y: turkey.y + (TURKEY.height - h), width: turkey.width - 16, height: h };
-  }
-
-  function takeHit() {
-    if (turkey.invulnerable > 0 || turkey.hiding > 0) return 0;
-    if (turkey.shield) {
-      turkey.shield = false;
-      turkey.invulnerable = 1.6;
-      return EVENT_HIT; // shield absorbs: farmer still gains a little ground
+function endRun(state, cause) {
+  state.over = true;
+  state.cause = cause;
+  if (cause === 'escaped') {
+    state.escaped = true;
+    emit(state, EVENT_ESCAPED, { score: state.score, time: state.time });
+    for (let i = 0; i < 90; i++) {
+      state.particles.push({
+        x: state.random.range(0, VIEW.width), y: state.random.range(-40, 200),
+        vx: state.random.range(-30, 30), vy: state.random.range(60, 200),
+        life: state.random.range(1, 2.4), maxLife: 2.4, size: state.random.range(5, 10),
+        color: ['#ff5a4d', '#ffd94d', '#7ec8f7', '#8dff7a', '#ff9ad5'][i % 5],
+      });
     }
-    state.lives -= 1;
-    state.farmer = Math.min(100, state.farmer + 18);
-    turkey.invulnerable = 1.8;
-    turkey.squash = 0.3;
-    if (state.lives <= 0) { state.outcome = 'caught'; return EVENT_HIT | EVENT_OVER; }
-    return EVENT_HIT;
+  } else {
+    emit(state, EVENT_CAUGHT, { score: state.score, distance: state.distance });
   }
+}
 
-  function step(dt, actions) {
-    // actions: { jump, slide, hide } booleans for this step
-    state.elapsed += dt;
-    let events = 0;
-    const stageNow = stageFor(state.distance);
-    if (stageNow !== state.stage) { state.stage = stageNow; events |= EVENT_STAGE; }
-    state.speed = Math.min(SPEED.max, SPEED.base + state.distance * SPEED.perMetre + state.stage * 30);
+// One fixed 1/60 s step. `actions` is the drained input queue for this step.
+export function stepWorld(state, actions, slideHeld, dt) {
+  if (state.over) return;
+  const now = state.time + dt;
+  state.time = now;
+  const p = state.player;
+  const speed = currentSpeed(state);
 
-    // --- turkey physics ---
-    if (actions.jump && turkey.grounded && turkey.sliding <= 0) {
-      turkey.vy = TURKEY.jumpVelocity; turkey.grounded = false; turkey.squash = -0.18;
-    }
-    if (actions.slide && turkey.grounded) turkey.sliding = 0.55;
-    if (actions.hide && turkey.hiding <= 0 && turkey.grounded) {
-      turkey.hiding = 2.2; turkey.invulnerable = Math.max(turkey.invulnerable, 2.2);
-      state.farmer = Math.max(4, state.farmer - 12); // ducking into hay throws the farmer off
-    }
-    if (!turkey.grounded) {
-      turkey.vy += TURKEY.gravity * dt;
-      turkey.y += turkey.vy * dt;
-      if (turkey.y >= FIELD.groundY - TURKEY.height) {
-        turkey.y = FIELD.groundY - TURKEY.height; turkey.vy = 0; turkey.grounded = true; turkey.squash = 0.22;
+  // --- input: jump with coyote time + buffer, double jump in the air ---
+  for (const action of actions) {
+    if (action === 'jump') {
+      if (p.grounded || now < p.coyoteUntil) {
+        p.vy = PHYSICS.jumpVelocity;
+        p.grounded = false;
+        p.jumps = 1;
+        p.squash = -0.18;
+        state.gobbles += 1;
+        burst(state, p.x + 20, GROUND_Y - 10, '#d9c9a8', 6, 120);
+      } else if (p.jumps < 2) {
+        p.vy = PHYSICS.doubleJumpVelocity;
+        p.jumps = 2;
+        p.squash = -0.22;
+        burst(state, p.x + 32, p.y + 50, '#ffffff', 10, 160);
+      } else {
+        p.jumpBufferUntil = now + PHYSICS.jumpBuffer;
+      }
+    } else if (action === 'slide') {
+      if (p.grounded) {
+        p.sliding = true;
+        p.slideUntil = now + PHYSICS.slideTime;
       }
     }
-    if (turkey.sliding > 0) turkey.sliding -= dt;
-    if (turkey.hiding > 0) turkey.hiding -= dt;
-    if (turkey.invulnerable > 0) turkey.invulnerable -= dt;
-    if (turkey.squash !== 0) turkey.squash *= Math.pow(0.02, dt);
+  }
+  if (slideHeld && p.grounded && !p.sliding) {
+    p.sliding = true;
+    p.slideUntil = now + PHYSICS.slideTime;
+  }
+  if (p.sliding && now >= p.slideUntil && !slideHeld) p.sliding = false;
+  if (p.sliding && !p.grounded) p.sliding = false;
 
-    // --- scroll the world ---
-    const scroll = state.speed * dt;
-    state.distance += (scroll / 34); // ~34 px per metre
-    state.score += SCORE.metre * (scroll / 34);
-    // The farmer creeps closer while you run, and falls back when you run clean.
-    state.farmer = Math.max(6, Math.min(96, state.farmer + dt * 0.7 - dt * 1.2));
-    if (state.distance >= ESCAPE_DISTANCE) {
-      state.outcome = 'escaped';
-      for (let i = 0; i < 90; i += 1) {
-        state.confetti.push({ x: random() * FIELD.width, y: random() * 340, vx: (random() - 0.5) * 90, vy: 90 + random() * 140, color: ['#ffb703', '#e63946', '#2a9d8f', '#f2c94c'][i % 4], size: 6 + random() * 8, rot: random() * 6 });
+  // --- vertical physics ---
+  if (!p.grounded) {
+    p.vy += PHYSICS.gravity * dt;
+    p.y += p.vy * dt;
+    if (p.y >= GROUND_Y - TURKEY.height) {
+      p.y = GROUND_Y - TURKEY.height;
+      p.vy = 0;
+      p.grounded = true;
+      p.jumps = 0;
+      p.squash = 0.16;
+      burst(state, p.x + 32, GROUND_Y - 6, '#d9c9a8', 8, 140);
+      if (now < p.jumpBufferUntil) {
+        p.vy = PHYSICS.jumpVelocity;
+        p.grounded = false;
+        p.jumps = 1;
+        p.jumpBufferUntil = -100;
       }
-      return events | EVENT_ESCAPED | EVENT_OVER;
     }
+  } else {
+    p.coyoteUntil = now + PHYSICS.coyoteTime;
+  }
+  p.runPhase += dt * (speed / 28);
+  p.squash *= 0.88;
+  if (Math.abs(p.squash) < 0.01) p.squash = 0;
 
-    // --- spawning ---
-    state.spawnIn -= dt;
-    if (state.spawnIn <= 0) {
-      spawnObstacle();
-      const gap = SPAWN.minGap + random() * (SPAWN.maxGap - SPAWN.minGap) - state.stage * SPAWN.gapShrinkPerStage;
-      state.spawnIn = Math.max(0.55, gap / state.speed);
+  // --- forward motion, distance and score trickle ---
+  const moved = speed * dt;
+  state.distance += moved * METERS_PER_PX;
+  state.score += moved * METERS_PER_PX * 2;
+  state.distanceSinceSpawn += moved;
+
+  // --- stage changes: a heart, a banner, and a 2 s breather with no obstacles ---
+  const stage = stageFor(state.distance);
+  if (stage !== state.stage) {
+    state.stage = stage;
+    state.stageClearAt = now;
+    state.breatherUntil = now + 2;
+    state.hearts = Math.min(3, state.hearts + 1);
+    addPopup(state, TURKEY_X + 30, 200, 'STAGE CLEAR  +1 ♥', '#8dff7a');
+    emit(state, EVENT_STAGE, { stage, name: STAGES[stage].name });
+  }
+
+  // --- spawning, guarded by the fairness rules ---
+  if (now > state.breatherUntil) {
+    const kind = state.guard.maybeSpawn(state.stage, now, now, state.obstacles, state.distanceSinceSpawn, speed);
+    if (kind) {
+      spawnObstacle(state, kind);
+      state.distanceSinceSpawn = 0;
     }
-    state.pickupIn -= dt;
-    if (state.pickupIn <= 0) { spawnPickup(); state.pickupIn = 1.6 + random() * 1.8; }
+  }
+  maybeSpawnPickup(state);
 
-    // --- entities ---
-    const box = turkeyBox();
-    for (const e of entities) {
-      if (!e.active) continue;
-      e.x -= scroll;
-      if (e.kind === KIND_KNIFE) { e.y += e.vy * dt; e.bob += dt * 6; }
-      else e.bob += dt * 3;
-      if (e.x + e.width < -60 || e.y > FIELD.height + 40) { e.active = false; continue; }
-      if (!e.passed && e.x + e.width < turkey.x) {
-        e.passed = true;
-        if (e.kind <= KIND_PUDDLE) { state.score += SCORE.dodge; events |= EVENT_DODGE; }
-      }
-      if (turkey.hiding > 0 && e.kind !== KIND_KNIFE) continue; // hidden in hay: ground things pass by
-      if (overlaps(box, e)) {
-        if (e.kind <= KIND_PUDDLE) {
-          // Slide only helps against low things; jumping clears fences, hay and ovens.
-          const low = e.kind === KIND_PUDDLE;
-          const tall = e.kind === KIND_OVEN;
-          const clearedBySlide = low && turkey.sliding > 0;
-          const clearedByJump = !low && !turkey.grounded && box.y + box.height <= e.y + 26;
-          const knifeDuck = e.kind === KIND_KNIFE && turkey.sliding > 0;
-          if (clearedBySlide || clearedByJump || knifeDuck) continue;
-          e.active = false;
-          events |= takeHit();
-          if (events & EVENT_OVER) return events;
-        } else {
-          e.active = false;
-          state.lastPickup = e.kind;
-          if (e.kind === KIND_CORN) state.score += SCORE.corn;
-          else if (e.kind === KIND_PIE) state.score += SCORE.pie;
-          else if (e.kind === KIND_GRAVY) { turkey.shield = true; state.score += 50; }
-          events |= EVENT_PICKUP;
+  // --- move everything left; knives telegraph, then fall, then stick ---
+  for (const o of state.obstacles) {
+    const extra = OBSTACLES[o.kind].extraSpeed || 0;
+    o.x -= (speed + extra) * dt;
+    if (o.kind === 'knife') {
+      if (o.state === 'telegraph' && now >= o.stateUntil) {
+        o.state = 'falling';
+        o.vy = 0;
+      } else if (o.state === 'falling') {
+        o.vy += 4200 * dt;
+        o.y += o.vy * dt;
+        if (o.y >= GROUND_Y - o.height) {
+          o.y = GROUND_Y - o.height;
+          o.state = 'stuck';
+          o.stuckUntil = now + 1.4;
+          burst(state, o.x + 15, GROUND_Y - 6, '#c9b18a', 8, 140);
         }
+      } else if (o.state === 'stuck' && now >= o.stuckUntil) {
+        o.state = 'gone';
       }
     }
+  }
+  state.obstacles = state.obstacles.filter((o) => o.state !== 'gone' && o.x + o.width > -120);
 
-    // --- dust puffs while running on the ground ---
-    if (turkey.grounded && state.elapsed % 0.12 < dt) {
-      state.dust.push({ x: turkey.x + 6, y: FIELD.groundY - 4, r: 3 + random() * 5, life: 0.5 });
+  for (const pk of state.pickups) {
+    pk.x -= speed * dt;
+    pk.bob += dt * 3;
+  }
+  state.pickups = state.pickups.filter((pk) => !pk.taken && pk.x > -60);
+
+  // --- collisions ---
+  const box = playerBox(state);
+  for (const o of state.obstacles) {
+    if (o.state === 'telegraph') continue;
+    if (o.state === 'falling') {
+      // A falling knife only hurts if the turkey is under its marked spot.
+      if (o.x < box.x + box.width && o.x + o.width > box.x && o.y + o.height > box.y) {
+        hitPlayer(state, o);
+        o.state = 'gone';
+      }
+      continue;
     }
-    for (let i = state.dust.length - 1; i >= 0; i -= 1) {
-      const d = state.dust[i];
-      d.x -= scroll * 0.6; d.life -= dt; d.r += dt * 14;
-      if (d.life <= 0) state.dust.splice(i, 1);
+    if (!overlaps(box, obstacleBox(o))) continue;
+    if (o.kind === 'line' && p.sliding) continue;
+    if (o.kind === 'puddle' && (p.sliding || !p.grounded)) continue;
+    if (o.kind === 'hay' && p.sliding) continue;
+    if (o.kind === 'hay' && !p.grounded && box.y + box.height <= o.y + 6) continue;
+    if (!p.grounded && box.y + box.height <= o.y + 8 && (o.kind === 'fence' || o.kind === 'oven' || o.kind === 'pumpkin' || o.kind === 'dog' || o.kind === 'knife')) continue;
+    hitPlayer(state, o);
+    if (state.over) return;
+    // A live obstacle is consumed by the hit so one mistake costs one heart.
+    o.state = 'gone';
+  }
+  state.obstacles = state.obstacles.filter((o) => o.state !== 'gone');
+
+  for (const pk of state.pickups) {
+    if (pk.taken) continue;
+    const dx = pk.x - (box.x + box.width / 2);
+    const dy = pk.y - (box.y + box.height / 2);
+    if (dx * dx + dy * dy < (PICKUPS[pk.kind].radius + 44) * (PICKUPS[pk.kind].radius + 44)) {
+      pk.taken = true;
+      collectPickup(state, pk);
     }
-    return events;
   }
 
-  return { state, reset, step, turkeyBox };
+  // --- the farmer: clean running pushes him back, hits pull him close ---
+  state.farmer = Math.max(0, Math.min(100, state.farmer + FARMER.cleanDrift * dt));
+  if (state.farmer >= FARMER.caughtAt) {
+    endRun(state, 'caught');
+    return;
+  }
+
+  // --- scenery drift, particles, popups ---
+  for (const c of state.clouds) {
+    c.x -= (c.speed + speed * 0.05) * dt;
+    if (c.x < -160) { c.x = VIEW.width + 80; c.y = state.random.range(40, 220); }
+  }
+  for (const b of state.birds) {
+    b.x -= (b.speed + speed * 0.12) * dt;
+    b.phase += dt * 6;
+    if (b.x < -40) { b.x = VIEW.width + 40; b.y = state.random.range(70, 200); }
+  }
+  for (const f of state.fireflies) {
+    f.phase += dt * f.speed * 2;
+    f.x -= speed * 0.08 * dt;
+    if (f.x < -10) f.x = VIEW.width + 10;
+  }
+  for (const pt of state.particles) {
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.vy += 500 * dt;
+    pt.life -= dt;
+  }
+  state.particles = state.particles.filter((pt) => pt.life > 0);
+  for (const pop of state.popups) {
+    pop.y -= 42 * dt;
+    pop.life -= dt * 0.9;
+  }
+  state.popups = state.popups.filter((pop) => pop.life > 0);
+  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt);
+  if (state.flash > 0) state.flash = Math.max(0, state.flash - dt);
+
+  // --- the goal ---
+  if (state.distance >= GOAL_METERS) {
+    state.distance = GOAL_METERS;
+    endRun(state, 'escaped');
+  }
+}
+
+export function gradeFor(score, time) {
+  if (score >= 11000 && time <= 75) return 'S';
+  if (score >= 8500) return 'A';
+  if (score >= 6000) return 'B';
+  return 'C';
 }
