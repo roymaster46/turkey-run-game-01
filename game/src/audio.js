@@ -1,96 +1,65 @@
-// Synthesized WebAudio sounds — no audio files, no network. Everything is
-// guarded: if the browser has no AudioContext (or it is blocked), every call
-// is a silent no-op and the game still runs.
+// Gobble Dash 4 — tiny WebAudio bleeps. Everything is guarded: no
+// AudioContext is created until the first user gesture, every call is a
+// no-op when muted or unavailable, and the probe harness stubs all of
+// these functions anyway (it replaces every function on this object).
+window.GD3 = window.GD3 || {};
+(function (GD3) {
+  'use strict';
 
-GD3.AudioSys = (function () {
-  let ctx = null;
-  let master = null;
-  let muted = false;
-  let musicStep = 0;
-  let musicTimer = 0;
+  var AudioSys = {
+    muted: false,
+    ctx: null,
 
-  function ensure() {
-    if (ctx) return ctx;
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return null;
-      ctx = new AC();
-      master = ctx.createGain();
-      master.gain.value = muted ? 0 : 0.35;
-      master.connect(ctx.destination);
-    } catch (e) {
-      ctx = null;
-    }
-    return ctx;
-  }
+    ensure: function () {
+      if (this.muted || this.ctx) return;
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) this.ctx = new AC();
+      } catch (e) {
+        this.ctx = null;
+      }
+    },
 
-  function tone(freq, dur, type, vol, slideTo) {
-    const c = ensure();
-    if (!c || muted) return;
-    try {
-      const o = c.createOscillator();
-      const g = c.createGain();
-      o.type = type || 'sine';
-      o.frequency.setValueAtTime(freq, c.currentTime);
-      if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), c.currentTime + dur);
-      g.gain.setValueAtTime(vol || 0.2, c.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
-      o.connect(g);
-      g.connect(master);
-      o.start();
-      o.stop(c.currentTime + dur + 0.02);
-    } catch (e) { /* silent */ }
-  }
+    tone: function (freq, dur, type, vol, slideTo) {
+      if (this.muted || !this.ctx) return;
+      try {
+        if (this.ctx.state === 'suspended') this.ctx.resume();
+        var t = this.ctx.currentTime;
+        var o = this.ctx.createOscillator();
+        var g = this.ctx.createGain();
+        o.type = type || 'square';
+        o.frequency.setValueAtTime(freq, t);
+        if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+        g.gain.setValueAtTime(vol || 0.06, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.connect(g);
+        g.connect(this.ctx.destination);
+        o.start(t);
+        o.stop(t + dur);
+      } catch (e) {
+        // Sound must never break the game.
+      }
+    },
 
-  function noise(dur, vol, low) {
-    const c = ensure();
-    if (!c || muted) return;
-    try {
-      const len = Math.floor(c.sampleRate * dur);
-      const buf = c.createBuffer(1, len, c.sampleRate);
-      const d = buf.getChannelData(0);
-      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
-      const src = c.createBufferSource();
-      src.buffer = buf;
-      const f = c.createBiquadFilter();
-      f.type = 'lowpass';
-      f.frequency.value = low || 1200;
-      const g = c.createGain();
-      g.gain.value = vol || 0.15;
-      src.connect(f);
-      f.connect(g);
-      g.connect(master);
-      src.start();
-    } catch (e) { /* silent */ }
-  }
+    playJump: function () { this.tone(420, 0.12, 'square', 0.05, 760); },
+    playDouble: function () { this.tone(620, 0.12, 'square', 0.05, 990); },
+    playHit: function () { this.tone(160, 0.25, 'sawtooth', 0.09, 60); },
+    playPickup: function () { this.tone(880, 0.09, 'sine', 0.06, 1320); },
+    playShield: function () { this.tone(520, 0.2, 'triangle', 0.07, 240); },
+    playEscape: function () {
+      var self = this;
+      [523, 659, 784, 1046].forEach(function (f, i) {
+        setTimeout(function () { self.tone(f, 0.22, 'triangle', 0.07); }, i * 110);
+      });
+    },
+    playCaught: function () { this.tone(220, 0.5, 'sawtooth', 0.08, 55); },
+    playClick: function () { this.tone(700, 0.05, 'sine', 0.04); },
 
-  const S = {
-    unlock() { ensure(); if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {}); },
-    setMuted(m) { muted = !!m; if (master) master.gain.value = muted ? 0 : 0.35; },
-    isMuted() { return muted; },
-    gobble() { tone(320, 0.09, 'square', 0.16, 180); setTimeout(() => tone(280, 0.09, 'square', 0.16, 160), 110); setTimeout(() => tone(340, 0.12, 'square', 0.16, 200), 230); },
-    jump() { tone(300, 0.14, 'sine', 0.14, 620); },
-    land() { noise(0.08, 0.1, 500); },
-    hit() { tone(180, 0.22, 'sawtooth', 0.22, 60); noise(0.15, 0.16, 900); },
-    pickup() { tone(660, 0.08, 'sine', 0.16); setTimeout(() => tone(880, 0.1, 'sine', 0.16), 70); },
-    heart() { tone(523, 0.1, 'sine', 0.16); setTimeout(() => tone(659, 0.1, 'sine', 0.16), 90); setTimeout(() => tone(784, 0.16, 'sine', 0.16), 180); },
-    shield() { tone(440, 0.12, 'triangle', 0.16, 880); },
-    feather() { tone(880, 0.3, 'sine', 0.1, 1760); },
-    stage() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.16, 'triangle', 0.16), i * 110)); },
-    bark() { tone(220, 0.07, 'square', 0.14, 140); setTimeout(() => tone(200, 0.08, 'square', 0.14, 120), 90); },
-    knife() { tone(1200, 0.18, 'sine', 0.1, 300); },
-    fanfare() { [523, 659, 784, 1047, 1319].forEach((f, i) => setTimeout(() => tone(f, 0.2, 'triangle', 0.16), i * 120)); },
-    click() { tone(700, 0.05, 'sine', 0.12); },
-    // Tiny bass loop, called from the game tick; one note per beat.
-    music(dt) {
-      if (muted) return;
-      musicTimer += dt;
-      if (musicTimer < 0.42) return;
-      musicTimer = 0;
-      const bass = [131, 131, 165, 196, 131, 165, 196, 220];
-      tone(bass[musicStep % bass.length], 0.3, 'triangle', 0.05);
-      musicStep++;
+    toggleMute: function () {
+      this.muted = !this.muted;
+      return this.muted;
     },
   };
-  return S;
-})();
+
+  GD3.AudioSys = AudioSys;
+})(window.GD3);

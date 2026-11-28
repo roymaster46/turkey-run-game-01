@@ -1,713 +1,795 @@
-// Render: everything is drawn vector on one canvas (no images, no network).
-// Parallax per stage, squash-and-stretch turkey, trauma-based shake
-// (game-feel skill: shake moves the CAMERA only, never the simulation),
-// HUD driven by the world state, title / pause / caught / escaped screens.
+// Gobble Dash 4 — all drawing. One 1280×800 canvas, vector art only,
+// no images, no network. Render never touches the simulation except to
+// read it; camera shake is visual only.
+window.GD3 = window.GD3 || {};
+(function (GD3) {
+  'use strict';
 
-GD3.render = function (ctx, world, screen, ui) {
-  const W = GD3.W;
-  const H = GD3.H;
-  const stage = GD3.CFG.stages[world.stageIndex];
-  const night = world.stageIndex === 3;
+  var CFG = GD3.CFG;
+  var GROUND_Y = GD3.GROUND_Y;
+  var W = 1280;
+  var H = 800;
 
-  ctx.save();
-  // Screen shake: camera offset only, decays in world.js.
-  if (world.shake > 0) {
-    const s = world.shake * world.shake * 10;
-    ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
-  }
-
-  // --- sky ---
-  const sky = ctx.createLinearGradient(0, 0, 0, H);
-  sky.addColorStop(0, stage.sky[0]);
-  sky.addColorStop(1, stage.sky[1]);
-  ctx.fillStyle = sky;
-  ctx.fillRect(-20, -20, W + 40, H + 40);
-
-  const scroll = world.distance * GD3.PX_PER_METER;
-  if (night) {
-    GD3.drawMoon(ctx, 1080, 110);
-    GD3.drawStars(ctx, scroll, world.rng);
-    GD3.drawFireflies(ctx, scroll, world.tick);
-  } else {
-    GD3.drawSun(ctx, 1080, 110, world.stageIndex);
-    GD3.drawClouds(ctx, scroll);
-  }
-
-  // --- parallax hills (0.3x) and trees/barn silhouettes (0.6x) ---
-  GD3.drawHills(ctx, scroll, stage, night);
-  GD3.drawMidground(ctx, scroll, world.stageIndex, night);
-
-  // --- ground ---
-  ctx.fillStyle = stage.ground;
-  ctx.fillRect(-20, GD3.GROUND_Y, W + 40, H - GD3.GROUND_Y);
-  ctx.fillStyle = 'rgba(0,0,0,0.18)';
-  ctx.fillRect(-20, GD3.GROUND_Y, W + 40, 6);
-  // Ground texture: scrolling dashes.
-  ctx.fillStyle = 'rgba(255,255,255,0.10)';
-  const dashOff = scroll % 90;
-  for (let x = -dashOff; x < W; x += 90) ctx.fillRect(x, GD3.GROUND_Y + 46, 44, 5);
-  if (night) {
-    ctx.fillStyle = 'rgba(255,255,200,0.05)';
-    for (let x = -dashOff; x < W; x += 150) ctx.fillRect(x + 40, GD3.GROUND_Y + 90, 60, 4);
-  }
-
-  // --- pickups ---
-  for (const pk of world.pickups) GD3.drawPickup(ctx, pk, world.tick);
-
-  // --- falling knives (telegraph: shadow + glint + "!") ---
-  for (const k of world.knives) GD3.drawKnifeFall(ctx, k);
-
-  // --- obstacles ---
-  for (const ob of world.obstacles) GD3.drawObstacle(ctx, ob, world.tick);
-
-  // --- farmer (behind the turkey; proximity drives his x) ---
-  GD3.drawFarmer(ctx, world);
-
-  // --- turkey ---
-  GD3.drawTurkey(ctx, world);
-
-  // --- particles (dust, bursts, confetti) ---
-  for (const pt of world.particles) {
-    ctx.globalAlpha = Math.max(0, pt.life * 1.6);
-    ctx.fillStyle = pt.color;
-    ctx.fillRect(pt.x, pt.y, pt.size, pt.size);
-  }
-  ctx.globalAlpha = 1;
-
-  // --- slow-mo tint ---
-  if (world.slowT > 0) {
-    ctx.fillStyle = 'rgba(120,180,255,0.14)';
-    ctx.fillRect(-20, -20, W + 40, H + 40);
-  }
-  ctx.restore();
-
-  // --- HUD + screens (unshaken) ---
-  GD3.drawHUD(ctx, world, screen, ui);
-  if (screen === 'title') GD3.drawTitle(ctx, world, ui);
-  else if (screen === 'paused') GD3.drawPaused(ctx);
-  else if (screen === 'over') GD3.drawOver(ctx, world, ui);
-};
-
-// --- sky pieces -----------------------------------------------------------
-GD3.drawSun = function (ctx, x, y, stage) {
-  ctx.fillStyle = stage === 2 ? '#ffdf6b' : '#fff3a0';
-  ctx.beginPath();
-  ctx.arc(x, y, 46, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = 'rgba(255,240,160,0.35)';
-  ctx.beginPath();
-  ctx.arc(x, y, 66, 0, Math.PI * 2);
-  ctx.fill();
-};
-
-GD3.drawMoon = function (ctx, x, y) {
-  ctx.fillStyle = '#f4f1de';
-  ctx.beginPath();
-  ctx.arc(x, y, 38, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = 'rgba(244,241,222,0.25)';
-  ctx.beginPath();
-  ctx.arc(x, y, 54, 0, Math.PI * 2);
-  ctx.fill();
-};
-
-GD3.drawStars = function (ctx, scroll, rng) {
-  // Deterministic star field from a fixed seed (not the run rng).
-  const srng = GD3.makeRng(4242);
-  ctx.fillStyle = '#ffffff';
-  for (let i = 0; i < 70; i++) {
-    const x = srng() * GD3.W;
-    const y = srng() * 320;
-    const tw = 0.4 + 0.6 * Math.abs(Math.sin((scroll * 0.002 + i) * 1.7));
-    ctx.globalAlpha = tw;
-    ctx.fillRect(x, y, 2.4, 2.4);
-  }
-  ctx.globalAlpha = 1;
-};
-
-GD3.drawFireflies = function (ctx, scroll, tick) {
-  for (let i = 0; i < 14; i++) {
-    const x = ((i * 173 + scroll * 0.7) % (GD3.W + 80)) - 40;
-    const y = 420 + 90 * Math.sin(i * 2.3 + tick * 0.02) + (i % 3) * 30;
-    const a = 0.35 + 0.55 * Math.abs(Math.sin(tick * 0.05 + i));
-    ctx.globalAlpha = a;
-    ctx.fillStyle = '#ffe66d';
+  function rr(ctx, x, y, w, h, r) {
     ctx.beginPath();
-    ctx.arc(x, y, 3.2, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
   }
-  ctx.globalAlpha = 1;
-};
 
-GD3.drawClouds = function (ctx, scroll) {
-  ctx.fillStyle = 'rgba(255,255,255,0.85)';
-  for (let i = 0; i < 5; i++) {
-    const x = ((i * 397 - scroll * 0.25) % (GD3.W + 320) + GD3.W + 320) % (GD3.W + 320) - 160;
-    const y = 60 + (i % 3) * 55;
+  function ellipse(ctx, x, y, rx, ry) {
     ctx.beginPath();
-    ctx.ellipse(x, y, 62, 22, 0, 0, Math.PI * 2);
-    ctx.ellipse(x + 40, y + 8, 44, 18, 0, 0, Math.PI * 2);
-    ctx.ellipse(x - 42, y + 8, 40, 16, 0, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
   }
-};
 
-GD3.drawHills = function (ctx, scroll, stage, night) {
-  ctx.fillStyle = stage.hill;
-  ctx.beginPath();
-  ctx.moveTo(-20, GD3.GROUND_Y);
-  for (let x = -20; x <= GD3.W + 20; x += 40) {
-    const y = GD3.GROUND_Y - 70 - 46 * Math.sin((x + scroll * 0.3) * 0.006);
-    ctx.lineTo(x, y);
+  // Deterministic star positions (index-hash, no rng).
+  function starPos(i) {
+    var a = (i * 2654435761) % 1000 / 1000;
+    var b = (i * 40503) % 1000 / 1000;
+    return { x: a * W, y: b * 300 + 10, r: 0.6 + ((i * 97) % 10) / 10 * 1.1 };
   }
-  ctx.lineTo(GD3.W + 20, GD3.GROUND_Y);
-  ctx.closePath();
-  ctx.fill();
-  if (night) {
-    // Pine silhouettes on the hills.
-    ctx.fillStyle = '#14261a';
-    for (let i = 0; i < 9; i++) {
-      const x = ((i * 211 - scroll * 0.3) % (GD3.W + 200) + GD3.W + 200) % (GD3.W + 200) - 100;
-      const base = GD3.GROUND_Y - 60 - 30 * Math.sin((x + scroll * 0.3) * 0.006);
+
+  function drawSky(ctx, w) {
+    var st = GD3.STAGES[w.stageIndex];
+    var g = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+    g.addColorStop(0, st.skyTop);
+    g.addColorStop(1, st.skyBot);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, GROUND_Y);
+    if (st.night) {
+      for (var i = 0; i < 90; i++) {
+        var s = starPos(i);
+        ctx.globalAlpha = 0.35 + ((i * 37) % 10) / 16;
+        ctx.fillStyle = '#fff';
+        ellipse(ctx, s.x, s.y, s.r, s.r);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      // Moon, clear of the top-right HUD.
+      ctx.fillStyle = '#f5eeda';
+      ellipse(ctx, 1150, 185, 46, 46);
+      ctx.fill();
+      ctx.fillStyle = '#e3d9b8';
+      ellipse(ctx, 1134, 172, 9, 9);
+      ctx.fill();
+      ellipse(ctx, 1166, 198, 11, 11);
+      ctx.fill();
+      // Fireflies (deterministic drift from time).
+      for (var f = 0; f < 14; f++) {
+        var fx = ((f * 173) % 1200) + 40 + Math.sin(w.elapsed * 0.7 + f * 2.1) * 26;
+        var fy = 420 + ((f * 89) % 180) + Math.cos(w.elapsed * 0.9 + f) * 18;
+        ctx.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(w.elapsed * 1.6 + f * 3));
+        ctx.fillStyle = '#ffe66d';
+        ellipse(ctx, fx, fy, 3, 3);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      // Sun, clear of the top-right HUD.
+      ctx.fillStyle = '#fff3b0';
+      ellipse(ctx, 1120, 170, 46, 46);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      for (var c = 0; c < 3; c++) {
+        var cx = ((c * 430 + 180 - w.distance * 8) % 1400 + 1400) % 1400 - 60;
+        var cy = 70 + c * 55;
+        ellipse(ctx, cx, cy, 52, 18);
+        ctx.fill();
+        ellipse(ctx, cx + 34, cy + 6, 38, 14);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawHills(ctx, w) {
+    var st = GD3.STAGES[w.stageIndex];
+    var distPx = w.distance * CFG.pxPerMeter;
+    // Far hills (0.3× parallax).
+    ctx.fillStyle = st.hill;
+    ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND_Y);
+    for (var x = 0; x <= W; x += 16) {
+      var wx = x + distPx * 0.3;
+      var y = GROUND_Y - 60 - Math.sin(wx * 0.004) * 42 - Math.sin(wx * 0.011 + 2) * 18;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(W, GROUND_Y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    // Midground fence line (0.6× parallax): continuous rails across the
+    // whole width with posts every 220 px, planted on the ground line.
+    var off = (distPx * 0.6) % 220;
+    if (st.night) {
+      ctx.fillStyle = '#16241a';
+      for (var px = -off; px < W + 220; px += 220) {
+        // Pine silhouette.
+        ctx.beginPath();
+        ctx.moveTo(px, GROUND_Y);
+        ctx.lineTo(px + 26, GROUND_Y - 120);
+        ctx.lineTo(px + 52, GROUND_Y);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else {
+      ctx.fillStyle = 'rgba(0,0,0,0.20)';
+      ctx.fillRect(0, GROUND_Y - 58, W, 6);
+      ctx.fillRect(0, GROUND_Y - 38, W, 6);
+      for (var fx = -off; fx < W + 220; fx += 220) {
+        ctx.fillRect(fx, GROUND_Y - 64, 8, 64);
+      }
+    }
+  }
+
+  function drawGround(ctx, w) {
+    var st = GD3.STAGES[w.stageIndex];
+    ctx.fillStyle = st.ground;
+    ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.fillRect(0, GROUND_Y, W, 6);
+    // Scrolling ground dashes.
+    var off = (w.distance * CFG.pxPerMeter) % 90;
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    for (var x = -off; x < W; x += 90) {
+      ctx.fillRect(x, GROUND_Y + 58, 46, 5);
+    }
+  }
+
+  function drawPickup(ctx, pk) {
+    var bobY = pk.y + Math.sin(pk.bob) * 4;
+    ctx.save();
+    if (pk.kind === 'corn') {
+      ctx.fillStyle = '#f7c948';
+      ellipse(ctx, pk.x, bobY, 13, 17);
+      ctx.fill();
+      ctx.strokeStyle = '#d9a520';
+      ctx.lineWidth = 2;
+      for (var i = -1; i <= 1; i++) {
+        ctx.beginPath();
+        ctx.moveTo(pk.x + i * 6, bobY - 12);
+        ctx.lineTo(pk.x + i * 6, bobY + 12);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#7fae4c';
       ctx.beginPath();
-      ctx.moveTo(x, base - 92);
-      ctx.lineTo(x - 26, base);
-      ctx.lineTo(x + 26, base);
+      ctx.moveTo(pk.x - 12, bobY + 8);
+      ctx.lineTo(pk.x - 22, bobY + 20);
+      ctx.lineTo(pk.x - 4, bobY + 16);
+      ctx.closePath();
+      ctx.fill();
+    } else if (pk.kind === 'pie') {
+      ctx.fillStyle = '#c98f4e';
+      ellipse(ctx, pk.x, bobY + 4, 17, 9);
+      ctx.fill();
+      ctx.fillStyle = '#e74c3c';
+      ellipse(ctx, pk.x, bobY, 14, 7);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ellipse(ctx, pk.x - 4, bobY - 2, 3, 2);
+      ctx.fill();
+    } else if (pk.kind === 'gravy') {
+      ctx.fillStyle = '#5b7fa6';
+      rr(ctx, pk.x - 12, bobY - 10, 24, 20, 5);
+      ctx.fill();
+      ctx.fillStyle = '#8b5a2b';
+      ellipse(ctx, pk.x, bobY - 8, 9, 4);
+      ctx.fill();
+    } else if (pk.kind === 'feather') {
+      ctx.fillStyle = '#f1c40f';
+      ctx.beginPath();
+      ctx.moveTo(pk.x, bobY - 18);
+      ctx.quadraticCurveTo(pk.x + 14, bobY, pk.x, bobY + 16);
+      ctx.quadraticCurveTo(pk.x - 14, bobY, pk.x, bobY - 18);
+      ctx.fill();
+      ctx.strokeStyle = '#d4a017';
+      ctx.beginPath();
+      ctx.moveTo(pk.x, bobY - 14);
+      ctx.lineTo(pk.x, bobY + 14);
+      ctx.stroke();
+    } else if (pk.kind === 'heart') {
+      ctx.fillStyle = '#e74c3c';
+      ellipse(ctx, pk.x - 7, bobY - 4, 8, 8);
+      ctx.fill();
+      ellipse(ctx, pk.x + 7, bobY - 4, 8, 8);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(pk.x - 14, bobY - 2);
+      ctx.lineTo(pk.x, bobY + 14);
+      ctx.lineTo(pk.x + 14, bobY - 2);
       ctx.closePath();
       ctx.fill();
     }
-  }
-};
-
-GD3.drawMidground = function (ctx, scroll, stageIndex, night) {
-  // Fence posts scrolling at 0.6x, plus a barn in Farmyard/Barn stages.
-  ctx.strokeStyle = night ? '#0e1a12' : '#7a5230';
-  ctx.lineWidth = 5;
-  const off = (scroll * 0.6) % 130;
-  for (let x = -off; x < GD3.W; x += 130) {
-    ctx.beginPath();
-    ctx.moveTo(x, GD3.GROUND_Y - 44);
-    ctx.lineTo(x, GD3.GROUND_Y);
-    ctx.stroke();
-  }
-  ctx.lineWidth = 4;
-  ctx.beginPath();
-  ctx.moveTo(-20, GD3.GROUND_Y - 34);
-  ctx.lineTo(GD3.W + 20, GD3.GROUND_Y - 34);
-  ctx.stroke();
-  if (stageIndex <= 1) {
-    const bx = ((900 - scroll * 0.6) % (GD3.W + 700) + GD3.W + 700) % (GD3.W + 700) - 350;
-    ctx.fillStyle = night ? '#3a1f16' : '#a33d2a';
-    ctx.fillRect(bx, GD3.GROUND_Y - 150, 190, 150);
-    ctx.fillStyle = night ? '#2a160f' : '#7e2c1d';
-    ctx.beginPath();
-    ctx.moveTo(bx - 14, GD3.GROUND_Y - 150);
-    ctx.lineTo(bx + 95, GD3.GROUND_Y - 225);
-    ctx.lineTo(bx + 204, GD3.GROUND_Y - 150);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#f7d774';
-    ctx.fillRect(bx + 74, GD3.GROUND_Y - 90, 42, 90);
-  }
-};
-
-// --- entities ---------------------------------------------------------------
-GD3.drawTurkey = function (ctx, world) {
-  const p = world.player;
-  const blink = p.invulnT > 0 && Math.floor(world.tick / 4) % 2 === 0;
-  if (blink) return; // invulnerability blink
-  const squashY = 1 + p.squash;
-  const squashX = 1 - p.squash * 0.7;
-  const cx = p.x + p.w / 2;
-  const feetY = GD3.GROUND_Y;
-  const legSwing = p.grounded ? Math.sin(p.runPhase * 2.2) * 7 : 4;
-  ctx.save();
-  ctx.translate(cx, feetY);
-  ctx.scale(squashX, squashY);
-  if (world.shield) {
-    ctx.strokeStyle = 'rgba(255,217,77,0.9)';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(0, -34, 52, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-  // Legs.
-  ctx.strokeStyle = '#e8862e';
-  ctx.lineWidth = 4;
-  ctx.beginPath();
-  ctx.moveTo(-8, -14);
-  ctx.lineTo(-8 + legSwing, 0);
-  ctx.moveTo(8, -14);
-  ctx.lineTo(8 - legSwing, 0);
-  ctx.stroke();
-  // Tail feathers (fan).
-  ctx.fillStyle = '#8a5a2b';
-  for (let i = -2; i <= 2; i++) {
-    ctx.save();
-    ctx.rotate(i * 0.32);
-    ctx.beginPath();
-    ctx.ellipse(-26, -44, 9, 26, 0, 0, Math.PI * 2);
-    ctx.fill();
     ctx.restore();
   }
-  // Body.
-  ctx.fillStyle = '#a06a35';
-  ctx.beginPath();
-  ctx.ellipse(0, -30, 30, 24, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#c98d4b';
-  ctx.beginPath();
-  ctx.ellipse(2, -26, 22, 16, 0, 0, Math.PI * 2);
-  ctx.fill();
-  // Wing.
-  const wingFlap = p.grounded ? Math.sin(p.runPhase * 2.2) * 4 : -12;
-  ctx.fillStyle = '#7d4f24';
-  ctx.beginPath();
-  ctx.ellipse(-4, -30 + wingFlap * 0.4, 16, 10, -0.4, 0, Math.PI * 2);
-  ctx.fill();
-  // Head + beak + wattle + eye.
-  ctx.fillStyle = '#e8dcc8';
-  ctx.beginPath();
-  ctx.arc(24, -56, 13, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#e8862e';
-  ctx.beginPath();
-  ctx.moveTo(34, -58);
-  ctx.lineTo(48, -54);
-  ctx.lineTo(34, -50);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#d43d2a';
-  ctx.beginPath();
-  ctx.ellipse(30, -46, 4, 7, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#222';
-  ctx.beginPath();
-  ctx.arc(27, -59, 2.6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-};
 
-GD3.drawFarmer = function (ctx, world) {
-  // Farmer closes in as proximity rises: 320px behind at 0%, 80px at 100%.
-  const fx = world.player.x - 320 + world.farmer * 2.4;
-  if (fx < -90) return;
-  const feetY = GD3.GROUND_Y;
-  const bob = Math.sin(world.tick * 0.25) * 3;
-  ctx.save();
-  ctx.translate(fx, feetY + bob);
-  // Pitchfork.
-  ctx.strokeStyle = '#6b4423';
-  ctx.lineWidth = 4;
-  ctx.beginPath();
-  ctx.moveTo(34, -96);
-  ctx.lineTo(44, -6);
-  ctx.stroke();
-  ctx.strokeStyle = '#c9c9c9';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(28, -108);
-  ctx.lineTo(28, -92);
-  ctx.moveTo(34, -110);
-  ctx.lineTo(34, -92);
-  ctx.moveTo(40, -108);
-  ctx.lineTo(40, -92);
-  ctx.stroke();
-  // Body: overalls + shirt.
-  ctx.fillStyle = '#3f6fb5';
-  ctx.fillRect(-16, -58, 34, 58);
-  ctx.fillStyle = '#c94f38';
-  ctx.fillRect(-16, -58, 34, 22);
-  // Head + hat.
-  ctx.fillStyle = '#e8b98a';
-  ctx.beginPath();
-  ctx.arc(2, -72, 14, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#8a6d3b';
-  ctx.fillRect(-14, -92, 32, 8);
-  ctx.fillRect(-8, -106, 20, 16);
-  // Legs running.
-  ctx.strokeStyle = '#2e4a6b';
-  ctx.lineWidth = 5;
-  const sw = Math.sin(world.tick * 0.3) * 9;
-  ctx.beginPath();
-  ctx.moveTo(-8, -6);
-  ctx.lineTo(-8 + sw, 0);
-  ctx.moveTo(8, -6);
-  ctx.lineTo(8 - sw, 0);
-  ctx.stroke();
-  ctx.restore();
-};
-
-GD3.drawObstacle = function (ctx, ob, tick) {
-  const x = ob.x;
-  const y = ob.y;
-  if (ob.type === 'fence') {
-    ctx.fillStyle = '#7a5230';
-    ctx.fillRect(x, y, 8, ob.h);
-    ctx.fillRect(x + ob.w - 8, y, 8, ob.h);
-    ctx.fillRect(x, y + 8, ob.w, 7);
-    ctx.fillRect(x, y + 26, ob.w, 7);
-  } else if (ob.type === 'hay') {
-    ctx.fillStyle = '#d9a83e';
-    ctx.beginPath();
-    ctx.ellipse(x + ob.w / 2, y + ob.h - 12, ob.w / 2, 20, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#a67c22';
-    ctx.lineWidth = 2;
-    for (let i = -2; i <= 2; i++) {
+  function drawObstacle(ctx, ob, w) {
+    var x = ob.x, y = ob.y;
+    if (ob.type === 'fence') {
+      ctx.fillStyle = '#8b5a2b';
+      ctx.fillRect(x + 4, y, 8, ob.h);
+      ctx.fillRect(x + ob.w - 12, y, 8, ob.h);
+      ctx.fillStyle = '#a96f35';
+      ctx.fillRect(x, y + 8, ob.w, 8);
+      ctx.fillRect(x, y + 28, ob.w, 8);
+    } else if (ob.type === 'hay') {
+      ctx.fillStyle = '#e8b93e';
+      ellipse(ctx, x + ob.w / 2, y + ob.h - 10, ob.w / 2, 18);
+      ctx.fill();
+      ctx.fillStyle = '#f2cd5e';
+      ellipse(ctx, x + ob.w / 2, y + ob.h - 16, ob.w / 2 - 6, 16);
+      ctx.fill();
+      ctx.strokeStyle = '#c9962a';
+      ctx.lineWidth = 2;
+      for (var i = -2; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(x + ob.w / 2 + i * 12, y + 6);
+        ctx.lineTo(x + ob.w / 2 + i * 12, y + ob.h - 14);
+        ctx.stroke();
+      }
+    } else if (ob.type === 'puddle') {
+      ctx.fillStyle = '#5aa9e6';
+      ellipse(ctx, x + ob.w / 2, y + ob.h / 2, ob.w / 2, ob.h / 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ellipse(ctx, x + ob.w / 2 - 14, y + ob.h / 2 - 2, 16, 3);
+      ctx.fill();
+    } else if (ob.type === 'oven') {
+      ctx.fillStyle = '#3d3d3d';
+      rr(ctx, x, y, ob.w, ob.h, 6);
+      ctx.fill();
+      ctx.fillStyle = '#ff9d2e';
+      rr(ctx, x + 12, y + 34, ob.w - 24, 26, 4);
+      ctx.fill();
+      ctx.fillStyle = '#2b2b2b';
+      ctx.fillRect(x + 12, y + 12, ob.w - 24, 10);
+      ctx.fillStyle = '#c0c0c0';
+      ctx.fillRect(x + 8, y + 68, ob.w - 16, 5);
+      ctx.fillStyle = '#555';
+      ctx.fillRect(x + ob.w - 18, y - 14, 10, 16);
+    } else if (ob.type === 'pumpkin') {
+      ctx.fillStyle = '#e67e22';
+      ellipse(ctx, x + ob.w / 2, y + ob.h / 2, ob.w / 2, ob.h / 2 - 2);
+      ctx.fill();
+      ctx.strokeStyle = '#c85f0e';
+      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(x + ob.w / 2 + i * 12, y + 6);
-      ctx.lineTo(x + ob.w / 2 + i * 12, y + ob.h - 8);
+      ctx.moveTo(x + ob.w / 2 - 12, y + 4);
+      ctx.quadraticCurveTo(x + ob.w / 2 - 16, y + ob.h / 2, x + ob.w / 2 - 12, y + ob.h - 4);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(x + ob.w / 2 + 12, y + 4);
+      ctx.quadraticCurveTo(x + ob.w / 2 + 16, y + ob.h / 2, x + ob.w / 2 + 12, y + ob.h - 4);
+      ctx.stroke();
+      ctx.fillStyle = '#2e7d32';
+      ctx.fillRect(x + ob.w / 2 - 3, y - 8, 6, 12);
+      // Rolling face.
+      ctx.fillStyle = '#222';
+      ellipse(ctx, x + 18, y + 22, 4, 5);
+      ctx.fill();
+      ellipse(ctx, x + 38, y + 22, 4, 5);
+      ctx.fill();
+    } else if (ob.type === 'dog') {
+      var run = Math.sin(w.elapsed * 18 + ob.x * 0.05) * 6;
+      ctx.fillStyle = '#7a4a21';
+      ellipse(ctx, x + 34, y + 26, 26, 16);
+      ctx.fill();
+      ellipse(ctx, x + 56, y + 14, 13, 12);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(x + 48, y + 4);
+      ctx.lineTo(x + 52, y - 8);
+      ctx.lineTo(x + 58, y + 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#5d3717';
+      ctx.fillRect(x + 12, y + 34, 6, 12 + run * 0.3);
+      ctx.fillRect(x + 52, y + 34, 6, 12 - run * 0.3);
+      ctx.strokeStyle = '#7a4a21';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(x + 8, y + 20);
+      ctx.quadraticCurveTo(x - 4, y + 8 + run, x + 2, y + 2);
+      ctx.stroke();
+      ctx.fillStyle = '#222';
+      ellipse(ctx, x + 60, y + 12, 2.5, 2.5);
+      ctx.fill();
+    } else if (ob.type === 'clothesline') {
+      ctx.strokeStyle = '#6b4a2f';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(x + 4, y + ob.h);
+      ctx.lineTo(x + 4, y);
+      ctx.moveTo(x + ob.w - 4, y + ob.h);
+      ctx.lineTo(x + ob.w - 4, y);
+      ctx.stroke();
+      ctx.strokeStyle = '#d8cdb8';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(x, y + 4);
+      ctx.lineTo(x + ob.w, y + 4);
+      ctx.stroke();
+      var cols = ['#ffffff', '#2e9e5b', '#e74c3c'];
+      for (var i = 0; i < 3; i++) {
+        ctx.fillStyle = cols[i];
+        var cx = x + 14 + i * 30;
+        ctx.fillRect(cx, y + 6, 22, 26);
+        ctx.fillStyle = 'rgba(0,0,0,0.12)';
+        ctx.fillRect(cx, y + 6, 22, 4);
+      }
+    } else if (ob.type === 'knife') {
+      // Landed knife, stuck in the ground, tilted.
+      ctx.save();
+      ctx.translate(x + 13, y + 10);
+      ctx.rotate(0.35);
+      ctx.fillStyle = '#cfd6dd';
+      ctx.beginPath();
+      ctx.moveTo(-6, -34);
+      ctx.lineTo(6, -34);
+      ctx.lineTo(2, 8);
+      ctx.lineTo(-2, 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#5d3717';
+      ctx.fillRect(-7, 6, 14, 14);
+      ctx.restore();
+    }
+  }
+
+  function drawKnifeTelegraph(ctx, k, w) {
+    var x = k.targetX;
+    // Ground shadow: strong and wide (v4).
+    ctx.fillStyle = 'rgba(220,30,30,0.45)';
+    ellipse(ctx, x + 13, GROUND_Y + 4, 34, 7);
+    ctx.fill();
+    // Falling blade silhouette during the telegraph (v4): faint but visible.
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = '#7d8894';
+    ctx.beginPath();
+    ctx.moveTo(x + 6, k.y);
+    ctx.lineTo(x + 20, k.y);
+    ctx.lineTo(x + 16, k.y + 64);
+    ctx.lineTo(x + 10, k.y + 64);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    // Big bold warning (v4: 44 px).
+    ctx.fillStyle = '#e62020';
+    ctx.font = 'bold 44px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('!', x + 13, GROUND_Y - 96);
+    // Small glint mark at the landing spot.
+    ctx.strokeStyle = 'rgba(230,32,32,0.8)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(x - 8, GROUND_Y - 22);
+    ctx.lineTo(x + 34, GROUND_Y - 22);
+    ctx.stroke();
+  }
+
+  function drawFallingKnife(ctx, k) {
+    ctx.fillStyle = '#cfd6dd';
+    ctx.beginPath();
+    ctx.moveTo(k.x + 7, k.y);
+    ctx.lineTo(k.x + 19, k.y);
+    ctx.lineTo(k.x + 15, k.y + 64);
+    ctx.lineTo(k.x + 11, k.y + 64);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#5d3717';
+    ctx.fillRect(k.x + 6, k.y + 60, 14, 12);
+  }
+
+  function drawTurkey(ctx, w) {
+    var p = w.player;
+    if (w.invulnT > 0 && Math.floor(w.elapsed * 12) % 2 === 0) return; // blink
+    var runPhase = w.distance * CFG.pxPerMeter;
+    var squash = 1;
+    var stretch = 1;
+    if (!p.grounded) {
+      stretch = 1 + Math.min(0.12, Math.abs(p.vy) / 9000);
+      squash = 1 - (stretch - 1) * 0.6;
+    } else if (p.squashT > 0) {
+      squash = 1.16;
+      stretch = 0.86;
+    }
+    ctx.save();
+    ctx.translate(p.x + p.w / 2, p.y + p.h);
+    ctx.scale(squash, stretch);
+    ctx.translate(-(p.x + p.w / 2), -(p.y + p.h));
+    var bx = p.x + p.w / 2;
+    var by = p.y + p.h;
+    if (p.sliding) {
+      // Low slide pose: body flat, legs forward.
+      ctx.fillStyle = '#8a5a2b';
+      ellipse(ctx, bx, by - 14, 32, 13);
+      ctx.fill();
+      ctx.fillStyle = '#a96f35';
+      ellipse(ctx, bx + 24, by - 18, 13, 10);
+      ctx.fill();
+      ctx.fillStyle = '#f39c12';
+      ctx.beginPath();
+      ctx.moveTo(bx + 34, by - 20);
+      ctx.lineTo(bx + 46, by - 16);
+      ctx.lineTo(bx + 34, by - 14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#e74c3c';
+      ellipse(ctx, bx + 30, by - 10, 4, 6);
+      ctx.fill();
+      ctx.fillStyle = '#222';
+      ellipse(ctx, bx + 28, by - 22, 2.5, 2.5);
+      ctx.fill();
+      ctx.strokeStyle = '#f39c12';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(bx - 20, by - 8);
+      ctx.lineTo(bx - 34, by - 2);
+      ctx.stroke();
+    } else {
+      var legSwing = p.grounded ? Math.sin(runPhase * 0.55) * 9 : 4;
+      // Tail feathers.
+      ctx.fillStyle = '#a96f35';
+      for (var f = -1; f <= 1; f++) {
+        ctx.save();
+        ctx.translate(bx - 22, by - 34);
+        ctx.rotate(f * 0.5 - 0.5);
+        ellipse(ctx, -12, 0, 16, 7);
+        ctx.fill();
+        ctx.restore();
+      }
+      // Legs.
+      ctx.strokeStyle = '#f39c12';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(bx - 6, by - 12);
+      ctx.lineTo(bx - 6 + legSwing, by);
+      ctx.moveTo(bx + 8, by - 12);
+      ctx.lineTo(bx + 8 - legSwing, by);
+      ctx.stroke();
+      // Body.
+      ctx.fillStyle = '#8a5a2b';
+      ellipse(ctx, bx, by - 26, 26, 22);
+      ctx.fill();
+      // Wing.
+      ctx.fillStyle = '#6e4520';
+      ellipse(ctx, bx - 2, by - 26, 14, 10);
+      ctx.fill();
+      // Head + beak + wattle.
+      ctx.fillStyle = '#a96f35';
+      ellipse(ctx, bx + 22, by - 50, 12, 11);
+      ctx.fill();
+      ctx.fillStyle = '#f39c12';
+      ctx.beginPath();
+      ctx.moveTo(bx + 32, by - 52);
+      ctx.lineTo(bx + 44, by - 48);
+      ctx.lineTo(bx + 32, by - 44);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#e74c3c';
+      ellipse(ctx, bx + 30, by - 40, 4, 6);
+      ctx.fill();
+      ctx.fillStyle = '#222';
+      ellipse(ctx, bx + 26, by - 53, 2.5, 2.5);
+      ctx.fill();
+      // Little red head tuft.
+      ctx.strokeStyle = '#e74c3c';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(bx + 20, by - 60);
+      ctx.lineTo(bx + 22, by - 66);
       ctx.stroke();
     }
-  } else if (ob.type === 'puddle') {
-    ctx.fillStyle = '#5a8fd0';
-    ctx.beginPath();
-    ctx.ellipse(x + ob.w / 2, y + ob.h - 6, ob.w / 2, 9, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.5)';
-    ctx.beginPath();
-    ctx.ellipse(x + ob.w / 2 - 12, y + ob.h - 7, 18, 3, 0, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (ob.type === 'oven') {
-    ctx.fillStyle = '#4a4a52';
-    ctx.fillRect(x, y, ob.w, ob.h);
-    ctx.fillStyle = '#2c2c32';
-    ctx.fillRect(x + 8, y + 10, ob.w - 16, 34);
-    ctx.fillStyle = '#ff9d2e';
-    ctx.beginPath();
-    ctx.ellipse(x + ob.w / 2, y + 27, 16, 10, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#888';
-    ctx.fillRect(x + 8, y + 52, ob.w - 16, 8);
-    ctx.fillStyle = '#ff5a4d';
-    ctx.beginPath();
-    ctx.arc(x + 16, y + 56, 3, 0, Math.PI * 2);
-    ctx.arc(x + 30, y + 56, 3, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (ob.type === 'pumpkin') {
-    const roll = tick * 0.12;
+    ctx.restore();
+    // Shield ring.
+    if (w.shield) {
+      ctx.strokeStyle = 'rgba(91,127,166,0.9)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(bx, by - 28, 42, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function drawFarmer(ctx, w) {
+    var fx = w.player.x - (320 - 240 * (w.farmer / 100));
+    if (fx < -90) return;
+    var run = Math.sin(w.elapsed * 14) * 7;
     ctx.save();
-    ctx.translate(x + ob.w / 2, y + ob.h / 2);
-    ctx.rotate(roll % (Math.PI * 2));
-    ctx.fillStyle = '#e8862e';
+    ctx.translate(fx, GROUND_Y);
+    // Legs.
+    ctx.strokeStyle = '#2c4a7c';
+    ctx.lineWidth = 6;
     ctx.beginPath();
-    ctx.arc(0, 0, 26, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#b45f16';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(0, 0, 18, 0, Math.PI * 2);
+    ctx.moveTo(0, -34);
+    ctx.lineTo(-6 + run, 0);
+    ctx.moveTo(0, -34);
+    ctx.lineTo(6 - run, 0);
     ctx.stroke();
-    ctx.restore();
-    ctx.fillStyle = '#3f7a2e';
-    ctx.fillRect(x + ob.w / 2 - 3, y - 6, 6, 10);
-  } else if (ob.type === 'knife') {
-    ctx.save();
-    ctx.translate(x + ob.w / 2, y + 10);
-    ctx.rotate(0.12);
-    ctx.fillStyle = '#d7dde6';
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(10, 26);
-    ctx.lineTo(0, 52);
-    ctx.lineTo(-10, 26);
-    ctx.closePath();
+    // Overalls + shirt.
+    ctx.fillStyle = '#e74c3c';
+    ctx.fillRect(-14, -72, 28, 26);
+    ctx.fillStyle = '#2c4a7c';
+    ctx.fillRect(-13, -48, 26, 16);
+    // Head + straw hat.
+    ctx.fillStyle = '#f0c08a';
+    ellipse(ctx, 0, -82, 11, 11);
     ctx.fill();
-    ctx.fillStyle = '#5a4632';
-    ctx.fillRect(-5, 50, 10, 14);
-    ctx.restore();
-  } else if (ob.type === 'dog') {
-    const bob = Math.sin(tick * 0.35) * 3;
-    ctx.fillStyle = '#8a6d4b';
-    ctx.fillRect(x + 6, y + 14 + bob, 52, 24);
-    ctx.fillRect(x + 44, y + 2 + bob, 24, 18);
-    ctx.fillStyle = '#6b4f33';
-    ctx.beginPath();
-    ctx.moveTo(x + 44, y + 4 + bob);
-    ctx.lineTo(x + 36, y - 4 + bob);
-    ctx.lineTo(x + 52, y + 2 + bob);
-    ctx.closePath();
+    ctx.fillStyle = '#f7c948';
+    ellipse(ctx, 0, -90, 18, 5);
     ctx.fill();
-    ctx.fillStyle = '#222';
-    ctx.beginPath();
-    ctx.arc(x + 62, y + 8 + bob, 2.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#5a3d24';
+    ctx.fillRect(-10, -102, 20, 12);
+    // Pitchfork.
+    ctx.strokeStyle = '#8a6d3b';
     ctx.lineWidth = 4;
     ctx.beginPath();
-    ctx.moveTo(x + 12, y + 38);
-    ctx.lineTo(x + 4, y + 46);
-    ctx.moveTo(x + 52, y + 38);
-    ctx.lineTo(x + 60, y + 46);
+    ctx.moveTo(16, -70);
+    ctx.lineTo(26, -110);
     ctx.stroke();
-    ctx.strokeStyle = '#d43d2a';
-    ctx.beginPath();
-    ctx.moveTo(x + 60, y + 44 + bob);
-    ctx.lineTo(x + 74, y + 44 + bob);
-    ctx.stroke();
-  } else if (ob.type === 'clothesline') {
-    ctx.strokeStyle = '#5a4632';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(x - 4, y + 4);
-    ctx.lineTo(x + ob.w + 4, y + 4);
-    ctx.stroke();
-    ctx.fillStyle = '#e8e4d8';
-    ctx.fillRect(x + 8, y + 6, 22, 30);
-    ctx.fillStyle = '#7fae4c';
-    ctx.fillRect(x + 38, y + 6, 22, 34);
-    ctx.fillStyle = '#c94f38';
-    ctx.fillRect(x + 68, y + 6, 22, 28);
-    ctx.fillStyle = '#8a6d3b';
-    ctx.fillRect(x - 4, y, 5, ob.h);
-    ctx.fillRect(x + ob.w - 1, y, 5, ob.h);
-  }
-};
-
-GD3.drawKnifeFall = function (ctx, k) {
-  // Telegraph while t > 0: shadow on the ground + glint + "!" above the spot.
-  const gx = k.targetX;
-  ctx.fillStyle = 'rgba(0,0,0,0.30)';
-  ctx.beginPath();
-  ctx.ellipse(gx, GD3.GROUND_Y + 4, 26, 7, 0, 0, Math.PI * 2);
-  ctx.fill();
-  if (k.t > 0) {
-    ctx.fillStyle = '#d43d2a';
-    ctx.font = 'bold 30px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('!', gx, GD3.GROUND_Y - 120);
-    ctx.fillStyle = '#fff8d0';
-    ctx.beginPath();
-    ctx.arc(gx, 120 + Math.sin(k.t * 20) * 6, 7, 0, Math.PI * 2);
-    ctx.fill();
-  } else {
-    ctx.save();
-    ctx.translate(k.x, k.y);
-    ctx.rotate(0.12);
-    ctx.fillStyle = '#d7dde6';
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(10, 26);
-    ctx.lineTo(0, 52);
-    ctx.lineTo(-10, 26);
-    ctx.closePath();
-    ctx.fill();
     ctx.restore();
+    if (w.farmer > 55) {
+      ctx.fillStyle = '#e62020';
+      ctx.font = 'bold 26px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('!', fx, GROUND_Y - 118);
+    }
   }
-};
 
-GD3.drawPickup = function (ctx, pk, tick) {
-  const bob = Math.sin(tick * 0.08 + pk.x * 0.01) * 4;
-  const y = pk.y + bob;
-  if (pk.type === 'corn') {
-    ctx.fillStyle = '#ffd94d';
-    ctx.beginPath();
-    ctx.ellipse(pk.x, y, 9, 16, 0.3, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#3f7a2e';
-    ctx.fillRect(pk.x - 2, y - 22, 4, 8);
-  } else if (pk.type === 'pie') {
-    ctx.fillStyle = '#b45f16';
-    ctx.beginPath();
-    ctx.arc(pk.x, y, 15, 0, Math.PI);
-    ctx.fill();
-    ctx.fillStyle = '#e8a33d';
-    ctx.fillRect(pk.x - 15, y - 2, 30, 5);
-  } else if (pk.type === 'heart') {
-    ctx.fillStyle = '#e84a5f';
-    ctx.beginPath();
-    ctx.arc(pk.x - 6, y - 3, 8, 0, Math.PI * 2);
-    ctx.arc(pk.x + 6, y - 3, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(pk.x - 13, y - 1);
-    ctx.lineTo(pk.x, y + 12);
-    ctx.lineTo(pk.x + 13, y - 1);
-    ctx.closePath();
-    ctx.fill();
-  } else if (pk.type === 'gravy') {
-    ctx.fillStyle = '#8a6d3b';
-    ctx.fillRect(pk.x - 10, y - 12, 20, 18);
-    ctx.fillStyle = '#ffd94d';
-    ctx.beginPath();
-    ctx.arc(pk.x, y - 16, 6, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (pk.type === 'feather') {
-    ctx.fillStyle = '#ffd94d';
-    ctx.beginPath();
-    ctx.ellipse(pk.x, y, 7, 16, 0.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#c9a227';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(pk.x, y - 14);
-    ctx.lineTo(pk.x, y + 14);
-    ctx.stroke();
+  function drawParticles(ctx, w) {
+    for (var i = 0; i < w.particles.length; i++) {
+      var pt = w.particles[i];
+      var a = 1 - pt.t / pt.life;
+      ctx.globalAlpha = Math.max(0, a);
+      ctx.fillStyle = pt.color;
+      if (pt.kind === 'confetti') {
+        ctx.save();
+        ctx.translate(pt.x, pt.y);
+        ctx.rotate(pt.rot);
+        ctx.fillRect(-pt.size / 2, -pt.size / 4, pt.size, pt.size / 2);
+        ctx.restore();
+      } else {
+        ellipse(ctx, pt.x, pt.y, pt.size * a, pt.size * a);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
   }
-};
 
-// --- HUD + screens ----------------------------------------------------------
-GD3.drawHUD = function (ctx, world, screen, ui) {
-  const p = world.player;
-  ctx.textAlign = 'left';
-  ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  ctx.fillRect(16, 14, 300, 96);
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 26px sans-serif';
-  ctx.fillText('SCORE ' + Math.floor(world.score), 28, 48);
-  ctx.font = '20px sans-serif';
-  ctx.fillText(Math.floor(world.distance) + ' m  ·  ' + GD3.stageName(world.distance), 28, 78);
-  if (world.combo >= 2) {
-    ctx.fillStyle = '#ffd94d';
-    ctx.font = 'bold 20px sans-serif';
-    ctx.fillText('COMBO x' + (world.combo >= 6 ? 3 : 2), 28, 102);
-  }
-  // Hearts.
-  for (let i = 0; i < GD3.CFG.hearts.max; i++) {
-    ctx.fillStyle = i < world.hearts ? '#e84a5f' : 'rgba(255,255,255,0.25)';
-    const hx = 340 + i * 34;
-    const hy = 34;
-    ctx.beginPath();
-    ctx.arc(hx - 6, hy - 3, 8, 0, Math.PI * 2);
-    ctx.arc(hx + 6, hy - 3, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(hx - 13, hy - 1);
-    ctx.lineTo(hx, hy + 12);
-    ctx.lineTo(hx + 13, hy - 1);
-    ctx.closePath();
-    ctx.fill();
-  }
-  // Farmer bar (top right).
-  ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  ctx.fillRect(GD3.W - 316, 14, 300, 54);
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 16px sans-serif';
-  ctx.fillText('FARMER', GD3.W - 304, 36);
-  ctx.fillStyle = '#3a2a1a';
-  ctx.fillRect(GD3.W - 216, 22, 190, 16);
-  ctx.fillStyle = world.farmer > 70 ? '#e84a3f' : '#e8862e';
-  ctx.fillRect(GD3.W - 216, 22, 190 * (world.farmer / 100), 16);
-  // Progress bar (bottom).
-  const prog = Math.min(1, world.distance / GD3.CFG.finishMeters);
-  ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  ctx.fillRect(16, GD3.H - 30, GD3.W - 32, 14);
-  ctx.fillStyle = '#7fae4c';
-  ctx.fillRect(16, GD3.H - 30, (GD3.W - 32) * prog, 14);
-  ctx.fillStyle = '#fff';
-  ctx.font = '13px sans-serif';
-  ctx.fillText('HOME', GD3.W - 64, GD3.H - 34);
-  // Stage banner.
-  if (ui.banner) {
-    ctx.textAlign = 'center';
-    ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    ctx.fillRect(GD3.W / 2 - 260, 130, 520, 64);
-    ctx.fillStyle = '#ffd94d';
-    ctx.font = 'bold 34px sans-serif';
-    ctx.fillText(ui.banner, GD3.W / 2, 174);
+  function drawHUD(ctx, w) {
     ctx.textAlign = 'left';
-  }
-  // Slow-mo + shield indicators.
-  if (world.slowT > 0) {
-    ctx.fillStyle = '#7fb8ff';
-    ctx.font = 'bold 18px sans-serif';
-    ctx.fillText('SLOW-MO ' + world.slowT.toFixed(1) + 's', 28, 132);
-  }
-  if (world.shield) {
-    ctx.fillStyle = '#ffd94d';
-    ctx.font = 'bold 18px sans-serif';
-    ctx.fillText('SHIELD', 28, 156);
-  }
-  // Persistent control hints (first ~20s of a run).
-  if (screen === 'play' && world.elapsed < 20) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    rr(ctx, 16, 14, 250, 64, 10);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillText('SCORE ' + Math.floor(w.score), 28, 42);
+    ctx.font = '18px sans-serif';
+    ctx.fillText(Math.floor(w.distance) + ' m · ' + GD3.STAGES[w.stageIndex].name, 28, 66);
+    // Hearts.
+    ctx.textAlign = 'right';
+    ctx.font = '28px sans-serif';
+    var hearts = '';
+    for (var i = 0; i < CFG.heartsMax; i++) hearts += i < w.hearts ? '♥' : '♡';
+    ctx.fillStyle = '#e74c3c';
+    ctx.fillText(hearts, W - 24, 46);
+    // Farmer bar (top right, under hearts).
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    rr(ctx, W - 224, 58, 200, 18, 9);
+    ctx.fill();
+    ctx.fillStyle = w.farmer > 55 ? '#e62020' : '#f39c12';
+    var fw = Math.max(0, Math.min(1, w.farmer / 100)) * 196;
+    if (fw > 0) {
+      rr(ctx, W - 222, 60, fw, 14, 7);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('FARMER', W - 222, 71);
+    // Combo / status.
+    ctx.textAlign = 'left';
+    if (w.comboCount >= 2) {
+      ctx.fillStyle = '#f1c40f';
+      ctx.font = 'bold 22px sans-serif';
+      ctx.fillText('COMBO ×' + (w.comboCount >= 6 ? 3 : 2), 28, 108);
+    }
+    var sy = 108;
+    if (w.shield) {
+      ctx.fillStyle = '#5b7fa6';
+      ctx.font = 'bold 18px sans-serif';
+      ctx.fillText('🛡 SHIELD', 28, sy + 28);
+      sy += 24;
+    }
+    if (w.slowT > 0) {
+      ctx.fillStyle = '#f1c40f';
+      ctx.font = 'bold 18px sans-serif';
+      ctx.fillText('SLOW-MO ' + w.slowT.toFixed(1) + 's', 28, sy + 28);
+    }
+    // Progress bar with HOME marker.
+    var bx = 140, bw = W - 280, by = 762;
     ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.fillRect(GD3.W / 2 - 330, GD3.H - 84, 660, 40);
+    rr(ctx, bx, by, bw, 12, 6);
+    ctx.fill();
+    ctx.fillStyle = '#2ecc71';
+    var prog = Math.min(1, w.distance / CFG.finishM);
+    if (prog > 0) {
+      rr(ctx, bx, by, bw * prog, 12, 6);
+      ctx.fill();
+    }
     ctx.fillStyle = '#fff';
-    ctx.font = '17px sans-serif';
+    ctx.font = 'bold 16px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('SPACE / click = jump (x2)    DOWN = slide    P = pause    M = mute', GD3.W / 2, GD3.H - 58);
-    ctx.textAlign = 'left';
-  }
-  void p;
-};
-
-GD3.drawTitle = function (ctx, world, ui) {
-  ctx.fillStyle = 'rgba(20,16,8,0.55)';
-  ctx.fillRect(0, 0, GD3.W, GD3.H);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ffd94d';
-  ctx.font = 'bold 64px sans-serif';
-  ctx.fillText('GOBBLE DASH 3', GD3.W / 2, 210);
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 30px sans-serif';
-  ctx.fillText('The Great Turkey Escape', GD3.W / 2, 258);
-  ctx.font = '20px sans-serif';
-  ctx.fillText('Thanksgiving is coming. The farmer is coming faster. Run 1000 m home.', GD3.W / 2, 306);
-  ctx.fillStyle = 'rgba(255,255,255,0.92)';
-  ctx.fillRect(GD3.W / 2 - 330, 350, 660, 190);
-  ctx.fillStyle = '#222';
-  ctx.font = 'bold 20px sans-serif';
-  ctx.fillText('HOW TO PLAY', GD3.W / 2, 382);
-  ctx.font = '18px sans-serif';
-  ctx.fillText('SPACE / click / UP — jump (press again mid-air for a double jump)', GD3.W / 2, 414);
-  ctx.fillText('DOWN / S — slide under the clothesline', GD3.W / 2, 442);
-  ctx.fillText('Jump the fences, hay, ovens, pumpkins and dogs. Grab corn & pie.', GD3.W / 2, 470);
-  ctx.fillText('Gravy = shield. Golden feather = slow motion. Heart = +1 life.', GD3.W / 2, 498);
-  ctx.fillText('P — pause    M — mute', GD3.W / 2, 526);
-  ctx.fillStyle = '#ffd94d';
-  ctx.font = 'bold 26px sans-serif';
-  ctx.fillText(ui.blink ? 'PRESS SPACE TO RUN' : '', GD3.W / 2, 600);
-  ctx.fillStyle = '#fff';
-  ctx.font = '17px sans-serif';
-  const best = ui.best || 0;
-  if (best > 0) ctx.fillText('Best score: ' + Math.floor(best), GD3.W / 2, 640);
-  ctx.textAlign = 'left';
-};
-
-GD3.drawPaused = function (ctx) {
-  ctx.fillStyle = 'rgba(20,16,8,0.6)';
-  ctx.fillRect(0, 0, GD3.W, GD3.H);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 52px sans-serif';
-  ctx.fillText('PAUSED', GD3.W / 2, 380);
-  ctx.font = '20px sans-serif';
-  ctx.fillText('Press P to resume — SPACE to restart', GD3.W / 2, 424);
-  ctx.textAlign = 'left';
-};
-
-GD3.drawOver = function (ctx, world, ui) {
-  ctx.fillStyle = 'rgba(20,16,8,0.62)';
-  ctx.fillRect(0, 0, GD3.W, GD3.H);
-  ctx.textAlign = 'center';
-  if (world.escaped) {
-    ctx.fillStyle = '#ffd94d';
-    ctx.font = 'bold 58px sans-serif';
-    ctx.fillText('ESCAPED!', GD3.W / 2, 300);
+    ctx.fillText('⌂ HOME', bx + bw + 34, by + 11);
     ctx.fillStyle = '#fff';
-    ctx.font = '30px sans-serif';
-    ctx.fillText('The turkey made it home for Thanksgiving — as a guest, not dinner.', GD3.W / 2, 348);
-    ctx.fillStyle = '#ffd94d';
-    ctx.font = 'bold 44px sans-serif';
-    ctx.fillText('GRADE ' + (ui.grade || 'A'), GD3.W / 2, 420);
-  } else {
-    ctx.fillStyle = '#ff6b5e';
-    ctx.font = 'bold 58px sans-serif';
-    ctx.fillText('CAUGHT!', GD3.W / 2, 300);
+    ellipse(ctx, bx + bw * prog, by + 6, 7, 7);
+    ctx.fill();
+    // Stage banner.
+    if (w.bannerT > 0) {
+      ctx.globalAlpha = Math.min(1, w.bannerT);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 44px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = 6;
+      ctx.strokeText(w.bannerText, W / 2, 200);
+      ctx.fillText(w.bannerText, W / 2, 200);
+      ctx.globalAlpha = 1;
+    }
+    // Control hints for the first 20 s of a run.
+    if (w.elapsed < 20 && !w.over) {
+      ctx.fillStyle = 'rgba(0,0,0,0.5)';
+      rr(ctx, W / 2 - 330, 700, 660, 30, 15);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = '16px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('SPACE jump (×2 = double jump) · ↓ slide · P pause · M mute', W / 2, 720);
+    }
+  }
+
+  function drawTitle(ctx, w, best) {
+    drawSky(ctx, w);
+    drawHills(ctx, w);
+    drawGround(ctx, w);
+    // Idle turkey on the ground.
+    drawTurkey(ctx, w);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#5d3717';
+    ctx.font = 'bold 84px sans-serif';
+    ctx.strokeStyle = '#fff8e1';
+    ctx.lineWidth = 10;
+    ctx.strokeText('GOBBLE DASH 4', W / 2, 150);
+    ctx.fillText('GOBBLE DASH 4', W / 2, 150);
+    ctx.fillStyle = '#7a4a21';
+    ctx.font = 'bold 30px sans-serif';
+    ctx.fillText('The Great Turkey Escape', W / 2, 196);
+    ctx.fillStyle = '#5d3717';
+    ctx.font = '20px sans-serif';
+    ctx.fillText('Thanksgiving is coming. Run, turkey, run!', W / 2, 230);
+    // HOW TO PLAY box.
+    ctx.fillStyle = 'rgba(255,248,225,0.92)';
+    rr(ctx, W / 2 - 330, 280, 660, 190, 14);
+    ctx.fill();
+    ctx.strokeStyle = '#a96f35';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = '#5d3717';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillText('HOW TO PLAY', W / 2, 316);
+    ctx.font = '19px sans-serif';
+    ctx.textAlign = 'left';
+    var lines = [
+      'SPACE / ↑ / click — jump (again mid-air = double jump)',
+      '↓ — slide under the clothesline',
+      'Dodge fences, hay, ovens, dogs & carving knives',
+      'Grab corn & pie for points — combos multiply them',
+      'Gravy shields you · golden feather slows time',
+      'Escape 1000 m home before the farmer catches you!',
+    ];
+    for (var i = 0; i < lines.length; i++) {
+      ctx.fillText('•  ' + lines[i], W / 2 - 300, 348 + i * 22);
+    }
+    ctx.textAlign = 'center';
+    if (Math.floor(w.elapsed * 2) % 2 === 0) {
+      ctx.fillStyle = '#e62020';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.fillText('PRESS SPACE TO RUN', W / 2, 530);
+    }
+    if (best > 0) {
+      ctx.fillStyle = '#5d3717';
+      ctx.font = '18px sans-serif';
+      ctx.fillText('Best score: ' + best, W / 2, 566);
+    }
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    rr(ctx, W / 2 - 150, 580, 300, 30, 15);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = '15px sans-serif';
+    ctx.fillText('P pause · M mute · Enter restart', W / 2, 600);
+  }
+
+  function drawOver(ctx, w) {
+    ctx.fillStyle = 'rgba(20,12,8,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    if (w.escaped) {
+      ctx.fillStyle = '#f1c40f';
+      ctx.font = 'bold 72px sans-serif';
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = 8;
+      ctx.strokeText('ESCAPED!', W / 2, 250);
+      ctx.fillText('ESCAPED!', W / 2, 250);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 44px sans-serif';
+      ctx.fillText('GRADE ' + (w.grade || '—'), W / 2, 320);
+    } else {
+      ctx.fillStyle = '#ff6b5e';
+      ctx.font = 'bold 72px sans-serif';
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = 8;
+      ctx.strokeText('CAUGHT!', W / 2, 250);
+      ctx.fillText('CAUGHT!', W / 2, 250);
+      var reason = w.death && w.death.cause === 'farmer'
+        ? 'The farmer caught you!'
+        : 'Flattened by the ' + (w.death ? w.death.cause : 'farm') + '!';
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.fillText(reason, W / 2, 310);
+    }
     ctx.fillStyle = '#fff';
     ctx.font = '24px sans-serif';
-    const d = world.death;
-    const why = d ? (d.cause === 'farmer' ? 'The farmer caught up with you.' : 'Out of hearts' + (d.obstacle ? ' — the ' + d.obstacle + ' got you.' : '.')) : 'The farmer caught up with you.';
-    ctx.fillText(why, GD3.W / 2, 348);
-    if (d) ctx.fillText('Fell at ' + Math.floor(d.distance) + ' m in the ' + d.stage + ' after ' + d.hitsTaken + ' hits.', GD3.W / 2, 384);
+    ctx.fillText('Score ' + Math.floor(w.score) + '   ·   ' + Math.floor(w.distance) + ' m   ·   ' + w.elapsed.toFixed(1) + ' s', W / 2, 380);
+    ctx.fillText('Stage: ' + GD3.STAGES[w.stageIndex].name + '   ·   Hits taken: ' + w.hitsTaken, W / 2, 416);
+    if (Math.floor(w.elapsed * 2) % 2 === 0) {
+      ctx.fillStyle = '#ffe66d';
+      ctx.font = 'bold 26px sans-serif';
+      ctx.fillText('Press ENTER or SPACE to run again', W / 2, 480);
+    }
   }
-  ctx.fillStyle = '#fff';
-  ctx.font = '24px sans-serif';
-  ctx.fillText('Score ' + Math.floor(world.score) + '   ·   ' + Math.floor(world.distance) + ' m', GD3.W / 2, 470);
-  ctx.fillStyle = '#ffd94d';
-  ctx.font = 'bold 24px sans-serif';
-  ctx.fillText(ui.blink ? 'PRESS SPACE TO RUN AGAIN' : '', GD3.W / 2, 530);
-  ctx.textAlign = 'left';
-};
+
+  function render(ctx, view) {
+    var w = view.world;
+    var screen = view.screen;
+    ctx.save();
+    if (w.shake > 0) {
+      var s = w.shake * 7;
+      ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
+    }
+    if (screen === 'title') {
+      drawTitle(ctx, w, view.best || 0);
+    } else {
+      drawSky(ctx, w);
+      drawHills(ctx, w);
+      drawGround(ctx, w);
+      for (var i = 0; i < w.pickups.length; i++) drawPickup(ctx, w.pickups[i]);
+      for (var j = 0; j < w.obstacles.length; j++) drawObstacle(ctx, w.obstacles[j], w);
+      for (var k = 0; k < w.knives.length; k++) {
+        if (w.knives[k].state === 'telegraph') drawKnifeTelegraph(ctx, w.knives[k], w);
+        else drawFallingKnife(ctx, w.knives[k]);
+      }
+      drawFarmer(ctx, w);
+      drawTurkey(ctx, w);
+      drawParticles(ctx, w);
+      drawHUD(ctx, w);
+      if (screen === 'paused') {
+        ctx.fillStyle = 'rgba(20,12,8,0.6)';
+        ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 64px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('PAUSED', W / 2, 340);
+        ctx.font = '24px sans-serif';
+        ctx.fillText('P or SPACE to resume · ENTER to restart', W / 2, 392);
+      } else if (screen === 'over') {
+        drawOver(ctx, w);
+      }
+    }
+    ctx.restore();
+  }
+
+  GD3.render = render;
+  GD3.drawTitle = drawTitle;
+})(window.GD3);

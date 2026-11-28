@@ -1,48 +1,72 @@
-# Gobble Dash 3 — The Great Turkey Escape
+# Gobble Dash 4 — The Great Turkey Escape
 
-[![make.fun · turkey-run-game-01](https://make.fun/badge/turkey-run-game-01.svg)](https://make.fun/bounty/turkey-run-game-01?utm_source=github&utm_medium=readme&utm_campaign=turkey-run-game-01)
-[![rank](https://make.fun/badge/turkey-run-game-01/roymaster46/turkey-run-game-01/rank.svg)](https://make.fun/bounty/turkey-run-game-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=turkey-run-game-01)
-[![reward](https://make.fun/badge/turkey-run-game-01/roymaster46/turkey-run-game-01/reward.svg)](https://make.fun/bounty/turkey-run-game-01?utm_source=github&utm_medium=readme&utm_campaign=turkey-run-game-01)
+[![turkey-run-game-01](https://make.fun/badge/turkey-run-game-01.svg)](https://make.fun/c/turkey-run-game-01)
+[![rank](https://make.fun/badge/turkey-run-game-01/roymaster46/turkey-run-game-01/rank.svg)](https://make.fun/c/turkey-run-game-01)
+[![reward](https://make.fun/badge/turkey-run-game-01/roymaster46/turkey-run-game-01/reward.svg)](https://make.fun/c/turkey-run-game-01)
 
-Thanksgiving is coming, and the farmer is coming faster. Run 1000 m home
-through the Farmyard, the Barn, the Kitchen and the Night Forest — jump the
-fences, hay bales, ovens, rolling pumpkins and farm dogs, slide under the
-clothesline, dodge the falling carving knives, and don't let the farmer
-catch up.
+Thanksgiving is coming, and one brave turkey is not going to be dinner.
+**Gobble Dash 4** is a fast 2D canvas runner: sprint 1000 m home through the
+Farmyard, the Barn, the Kitchen and the Night Forest, jumping fences, hay
+bales, puddles, ovens, rolling pumpkins and chasing dogs, sliding under the
+clothesline — and dodging the farmer's carving knives — while the farmer
+himself closes in from behind.
+
+This is an entry for the [turkey-run-game-01 bounty on make.fun](https://make.fun/c/turkey-run-game-01).
 
 ## How to play
 
-- **SPACE / click / UP** — jump (press again mid-air for a double jump)
-- **DOWN / S** — slide under the clothesline
-- **P** — pause, **M** — mute
+Open `game/index.html` in a desktop browser (no server, no network needed),
+or serve the folder with any static server.
 
-Grab corn (+100) and pumpkin pie (+250, combos multiply up to x3), gravy
-for a one-hit shield, a golden feather for 3 seconds of slow motion, and
-rare hearts for +1 life. Every stage you clear restores a heart and gives
-you a breather. Escape 1000 m for a grade: S, A, B or C.
+| Key | Action |
+| --- | --- |
+| Space / ↑ / W / click | Jump — press again mid-air for a double jump |
+| ↓ / S | Slide (under the clothesline) |
+| P / Esc | Pause / resume |
+| M | Mute |
+| Enter | Restart after being caught or escaping |
 
-## v3 — what changed
+## The run
 
-Round 2's autopilot died 3 times out of 10, all in the late stages
-(993.7 m, 726.0 m, 748.9 m). v3 keeps the whole v2 game and fixes only
-late-stage fairness: wider reaction gaps in the Kitchen and Night Forest
-(>=1.32 s instead of 0.95-1.05 s), farmer +8% per hit instead of +12%
-with a faster retreat, knives on an 8-second late cooldown with a wider
-telegraph and a guaranteed-clear landing zone, more forgiving dog and
-clothesline hitboxes, and a 3-second breather into the Night Forest.
+- **1000 m home** across four stages: Farmyard (0–250 m), Barn (250–500 m),
+  Kitchen (500–750 m) and Night Forest (750–1000 m). Clearing a stage
+  restores one heart and grants a short breather.
+- **3 hearts.** A hit costs one heart and lets the farmer gain 8% on you;
+  clean running makes him fall back. At 100%, or at 0 hearts, you are caught.
+- **Fair by construction.** Every obstacle respects a minimum travel-time
+  gap (1.28–1.38 s per stage, plus extra after dogs, clotheslines and
+  ovens), so a jump and a slide are never demanded within 1.2 s of each
+  other. In v4 the carving knives joined the same contract: a knife only
+  falls when its arrival at the turkey is at least 1.0 s clear of every
+  other obstacle's arrival, and no new obstacle spawns into a live knife's
+  arrival window. Knives also telegraph louder — a big 44 px "!", a
+  stronger ground shadow, and a blade silhouette visibly descending.
+- **Pickups.** Corn (+100) and pie (+250, floats high — jump for it);
+  combos multiply points. Gravy grants a shield, a golden feather slows
+  time for 3 s, a heart restores a life.
+- **Score & grade.** Speed, clean clears and pickups build the score;
+  escaping grades S (≥14,000 in under 95 s), A (≥12,000), B (≥10,000),
+  else C.
 
-## Run it
+## Files
 
-Open `game/index.html` in a desktop browser — no server, no network, no
-install. Or serve it locally: `npx serve game` / `python3 -m http.server`
-from this folder.
+- `game/index.html` — the game page (canvas + scripts, no external assets)
+- `game/src/` — `random.js` (seeded RNG), `config.js` (all tuning),
+  `world.js` (deterministic simulation + knife fairness), `render.js`
+  (vector drawing), `audio.js` (WebAudio bleeps), `input.js`,
+  `shots.js` (staged `?shot=` stills), `main.js` (screens + loop + hooks)
+- `screenshots/` — four real renders of the game (title, chase, kitchen, escaped)
+- `main.ts` — hands the entry in: copies `game/` + `screenshots/` to the
+  output dir and writes `dossier.json` (default `/output`, or
+  `MAKEFUN_OUTPUT_DIR` outside the grader)
 
-## Build
+## Test hooks
 
-`main.ts` (Node 22, standard library only) copies `game/` and
-`screenshots/` to `/output` and writes `dossier.json` with the vendored
-make.fun library in `vendor/makefun-game.ts`:
+`window.__debug` exposes `getWorld()`, `getScreen()`, `autopilotAction(w)`,
+`getDeath()` and `getSpawnLog()`; `window.render_game_to_text()` returns the
+live state as JSON and `window.advanceTime(ms)` steps the simulation in
+fixed 1/60 s increments.
 
-```sh
-MAKEFUN_OUTPUT_DIR=out node main.ts
-```
+## License
+
+MIT License — see [LICENSE](LICENSE).
