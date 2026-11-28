@@ -1,73 +1,60 @@
-// Keyboard + mouse input, reduced to one-shot actions the game consumes.
-// Space / ArrowUp / click = jump (pressed again mid-air = double jump).
-// ArrowDown / S = slide. P = pause. M = mute. Nothing is hidden: every
-// control is shown on the title screen and in the first-seconds hint.
-export const ACTION_JUMP = 'jump';
-export const ACTION_SLIDE = 'slide';
-export const ACTION_PAUSE = 'pause';
-export const ACTION_MUTE = 'mute';
-export const ACTION_CONFIRM = 'confirm';
+// Keyboard + pointer input, exposed as named actions (input-systems skill:
+// gameplay reads actions, never raw keys). Edge flags are one-shot: the game
+// loop consumes them once per tick, so a press can never fire twice.
 
-export function createInput(canvas, onFirstGesture) {
-  const queue = [];
-  let slideHeld = false;
-  let heard = false;
+GD3.Input = (function () {
+  const edges = { jump: false, slide: false, pause: false, mute: false, restart: false, jumpReleased: false };
+  let jumpHeld = false;
+  let attached = false;
 
-  function push(action) {
-    queue.push(action);
-    if (!heard) {
-      heard = true;
-      if (onFirstGesture) onFirstGesture();
+  function press(action) {
+    if (action === 'jump') { edges.jump = true; jumpHeld = true; }
+    else if (action === 'slide') edges.slide = true;
+    else if (action === 'pause') edges.pause = true;
+    else if (action === 'mute') edges.mute = true;
+    else if (action === 'restart') edges.restart = true;
+  }
+
+  function onKeyDown(e) {
+    if (e.repeat) return;
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') { press('jump'); e.preventDefault(); }
+    else if (e.code === 'ArrowDown' || e.code === 'KeyS') { press('slide'); e.preventDefault(); }
+    else if (e.code === 'KeyP' || e.code === 'Escape') press('pause');
+    else if (e.code === 'KeyM') press('mute');
+    else if (e.code === 'Enter') press('restart');
+  }
+
+  function onKeyUp(e) {
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+      if (jumpHeld) edges.jumpReleased = true;
+      jumpHeld = false;
     }
   }
 
-  function onKeyDown(event) {
-    if (event.repeat) return;
-    const code = event.code;
-    if (code === 'Space' || code === 'ArrowUp' || code === 'KeyW') {
-      event.preventDefault();
-      push(ACTION_JUMP);
-      push(ACTION_CONFIRM);
-    } else if (code === 'ArrowDown' || code === 'KeyS') {
-      event.preventDefault();
-      slideHeld = true;
-      push(ACTION_SLIDE);
-    } else if (code === 'KeyP' || code === 'Escape') {
-      push(ACTION_PAUSE);
-    } else if (code === 'KeyM') {
-      push(ACTION_MUTE);
-    } else if (code === 'Enter') {
-      push(ACTION_CONFIRM);
-    }
-  }
-
-  function onKeyUp(event) {
-    if (event.code === 'ArrowDown' || event.code === 'KeyS') slideHeld = false;
-  }
-
-  function onPointerDown(event) {
-    event.preventDefault();
-    push(ACTION_JUMP);
-    push(ACTION_CONFIRM);
-  }
-
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('pointerdown', onPointerDown);
-
-  return {
-    // Take every queued action since the last frame, oldest first.
-    drain() {
-      const out = queue.splice(0, queue.length);
+  const I = {
+    attach() {
+      if (attached) return;
+      attached = true;
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('pointerdown', (e) => {
+        if (e.target && e.target.tagName === 'CANVAS') press('jump');
+      });
+    },
+    // Read + clear all edges for this tick. jumpHeld stays live.
+    poll() {
+      const out = { jump: edges.jump, slide: edges.slide, pause: edges.pause, mute: edges.mute, restart: edges.restart, jumpHeld, jumpReleased: edges.jumpReleased };
+      edges.jump = false;
+      edges.slide = false;
+      edges.pause = false;
+      edges.mute = false;
+      edges.restart = false;
+      edges.jumpReleased = false;
       return out;
     },
-    isSlideHeld() {
-      return slideHeld;
-    },
-    destroy() {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      canvas.removeEventListener('pointerdown', onPointerDown);
-    },
+    get jumpHeld() { return jumpHeld; },
+    // Test/autopilot helper: inject an action as if the player pressed it.
+    inject(action) { press(action); },
   };
-}
+  return I;
+})();

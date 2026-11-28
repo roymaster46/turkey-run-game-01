@@ -1,471 +1,415 @@
-// The world: one fixed-step simulation. The turkey runs in place at TURKEY_X
-// while obstacles, pickups and scenery scroll left. Every rule the fairness
-// contract promises lives here or in the spawn guard, never in the renderer.
-//
-// Events the game loop listens to: hit, pickup, shieldBlock, stageClear,
-// escaped, caught, slowmo, heart.
-import {
-  COMBO, FARMER, GOAL_METERS, GROUND_Y, METERS_PER_PX, OBSTACLES, PHYSICS,
-  PICKUPS, SPEED, STAGES, TURKEY, TURKEY_X, VIEW,
-} from './config.js';
-import { createSpawnGuard } from './fairness.js';
+// World: fixed-step simulation (1/60s). Physics, spawn director, collisions,
+// farmer, stages, pickups, combo, slow-mo — and the death ledger the v3
+// diagnosis needs: every death records seed, distance, stage, cause,
+// obstacle type, hits taken, hearts left and pickups used.
 
-export const EVENT_HIT = 'hit';
-export const EVENT_PICKUP = 'pickup';
-export const EVENT_SHIELD = 'shield';
-export const EVENT_STAGE = 'stage';
-export const EVENT_ESCAPED = 'escaped';
-export const EVENT_CAUGHT = 'caught';
-export const EVENT_SLOWMO = 'slowmo';
-export const EVENT_HEART = 'heart';
-export const EVENT_BARK = 'bark';
-
-let nextId = 1;
-
-export function createWorld(random) {
-  const guard = createSpawnGuard(random);
-  const state = {
-    random,
-    guard,
-    time: 0,
+GD3.createWorld = function (seed) {
+  const rng = GD3.makeRng(seed || 1);
+  const P = GD3.CFG.player;
+  return {
+    seed: seed || 1,
+    rng,
+    tick: 0,
+    elapsed: 0,
     distance: 0,
     score: 0,
-    hearts: 3,
-    stage: 0,
-    stageClearAt: -100,
-    breatherUntil: -100,
-    farmer: FARMER.start,
-    combo: 0,
-    multiplier: 1,
+    hearts: GD3.CFG.hearts.start,
+    farmer: 0,
+    speed: GD3.CFG.speed.base,
+    slowT: 0,
     shield: false,
-    slowmoUntil: -100,
-    invulnerableUntil: -100,
-    shake: 0,
-    flash: 0,
-    gobbles: 0,
+    combo: 0,
+    comboT: 0,
     over: false,
     escaped: false,
-    cause: null,
-    best: 0,
+    death: null,
+    stageIndex: 0,
+    stageClearAt: -1,
+    breatherT: 0,
+    knifeReadyAt: 4,
+    knives: [], // falling knives: {x, y, vy, targetX, t}
+    obstacles: [], // {type, x, y, w, h, action, passed}
+    pickups: [], // {type, x, y, taken}
+    particles: [], // {x, y, vx, vy, life, color, size}
+    lastSpawnX: 1e9, // far ahead so the first spawn is immediate-ish
+    lastSpawnType: null,
+    lastSpawnAction: null,
+    lastHitAt: -10,
+    hitsTaken: 0,
+    heartsPicked: 0,
+    slowmosUsed: 0,
+    shieldsUsed: 0,
+    shake: 0,
+    spawnLog: [], // {type, at} — refused spawns, for the fairness audit
     player: {
-      x: TURKEY_X, y: GROUND_Y - TURKEY.height, vy: 0,
-      width: TURKEY.width, height: TURKEY.height,
-      grounded: true, jumps: 0, sliding: false, slideUntil: -100,
-      coyoteUntil: -100, jumpBufferUntil: -100, runPhase: 0, squash: 0,
+      x: P.x, y: GD3.GROUND_Y - P.h, w: P.w, h: P.h,
+      vy: 0, grounded: true, sliding: false, slideT: 0,
+      jumpsUsed: 0, coyoteT: 0, bufferT: 0, invulnT: 0,
+      squash: 0, runPhase: 0,
     },
-    obstacles: [],
-    pickups: [],
-    particles: [],
-    popups: [],
-    clouds: [],
-    birds: [],
-    fireflies: [],
-    distanceSinceSpawn: 0,
-    lastPickupAt: -100,
-    lastGravyAt: -100,
-    lastFeatherAt: -100,
-    lastHeartAt: -100,
-    listeners: [],
   };
+};
 
-  for (let i = 0; i < 6; i++) {
-    state.clouds.push({ x: random.range(0, VIEW.width), y: random.range(40, 220), speed: random.range(8, 22), scale: random.range(0.6, 1.3) });
+GD3.worldSpeed = function (world) {
+  const S = GD3.CFG.speed;
+  let v = Math.min(S.max, S.base + world.distance * S.perMeter);
+  if (world.slowT > 0) v *= S.slowFactor;
+  return v;
+};
+
+GD3.stageOf = function (world) {
+  return GD3.stageAt(world.distance);
+};
+
+// --- spawning -------------------------------------------------------------
+GD3.maybeSpawn = function (world) {
+  const CFG = GD3.CFG;
+  const stage = GD3.stageOf(world);
+  const speed = world.speed;
+  // Breather after a stage clear, and the home stretch: no spawns.
+  if (world.breatherT > 0) return;
+  if (world.distance > CFG.finishMeters - CFG.homeStretchMeters) return;
+
+  const gapPx = GD3.Fairness.gapPxFor(stage, world.lastSpawnType, speed);
+  const needX = GD3.W + 80;
+  // Spawn when the last obstacle has travelled far enough left. Reference
+  // the RIGHTMOST obstacle, not the last array element: a landed knife is
+  // appended out of x-order (x≈880, mid-screen), so the last element can
+  // sit far left of the most recent spawn and the check would then allow a
+  // spawn right behind it — observed fences 266px apart (0.64s) against
+  // the >=1.28s contract, the seed 4/5 Barn deaths.
+  let lastX = -1e9;
+  for (const ob of world.obstacles) if (ob.x > lastX) lastX = ob.x;
+  const sinceLastPx = lastX < -1e8 ? 1e9 : needX - lastX;
+  if (sinceLastPx < gapPx * (1 + world.rng() * CFG.gapJitter)) {
+    // Not yet: but knives may still fall (they are timed, not spaced).
+    GD3.maybeKnife(world);
+    return;
   }
-  for (let i = 0; i < 5; i++) {
-    state.birds.push({ x: random.range(0, VIEW.width), y: random.range(70, 200), speed: random.range(30, 60), phase: random.range(0, 6) });
+  const table = CFG.spawnTable[stage];
+  const type = world.elapsed < CFG.graceSec ? 'fence' : GD3.pick(world.rng, table);
+  const def = CFG.obstacles[type];
+  const x = needX + GD3.range(world.rng, 0, 120);
+  const why = GD3.Fairness.checkSpawn(world, type, x);
+  if (why) {
+    world.spawnLog.push({ type, at: Math.floor(world.distance), why });
+    return;
   }
-  for (let i = 0; i < 40; i++) {
-    state.fireflies.push({ x: random.range(0, VIEW.width), y: random.range(120, 560), phase: random.range(0, 6), speed: random.range(0.4, 1.2) });
+  world.obstacles.push({
+    type, x, y: GD3.GROUND_Y - def.h, w: def.w, h: def.h,
+    action: def.action, passed: false,
+  });
+  world.lastSpawnX = x;
+  world.lastSpawnType = type;
+  world.lastSpawnAction = def.action;
+  GD3.maybePickup(world, x);
+  GD3.maybeKnife(world);
+};
+
+GD3.maybePickup = function (world, obstacleX) {
+  const CFG = GD3.CFG;
+  const r = world.rng;
+  if (r() > CFG.pickup.chancePerGap) return;
+  // Place the pickup in the clear gap BEFORE the new obstacle, never on it.
+  const x = obstacleX - GD3.range(r, 180, 320);
+  if (x < GD3.CFG.player.x + 120) return;
+  const roll = r();
+  let type = 'corn';
+  if (roll < CFG.pickup.gravyChance) type = 'gravy';
+  else if (roll < CFG.pickup.gravyChance + CFG.pickup.featherChance && world.distance > CFG.pickup.featherAfterM) type = 'feather';
+  else if (roll < CFG.pickup.gravyChance + CFG.pickup.featherChance + CFG.pickup.heartChance && world.distance > CFG.pickup.heartAfterM) type = 'heart';
+  else if (r() < 0.4) type = 'pie';
+  const high = type === 'pie' || r() < 0.35;
+  world.pickups.push({
+    type, x,
+    y: high ? GD3.GROUND_Y - 190 : GD3.GROUND_Y - 46,
+    taken: false,
+  });
+};
+
+GD3.maybeKnife = function (world) {
+  const CFG = GD3.CFG;
+  if (!GD3.Fairness.knifeAllowed(world)) return;
+  if (world.rng() > 0.5) return; // knives are occasional, not every gap
+  const targetX = CFG.player.x + CFG.knife.targetAheadPx;
+  world.knives.push({ x: targetX, y: -40, vy: 0, targetX, t: CFG.knife.telegraphSec });
+  world.knifeReadyAt = world.elapsed + GD3.Fairness.knifeCooldownSec(GD3.stageOf(world));
+  GD3.AudioSys.knife();
+};
+
+// --- player ---------------------------------------------------------------
+GD3.tryJump = function (world) {
+  const p = world.player;
+  const P = GD3.CFG.player;
+  const now = world.elapsed;
+  if (p.grounded || now - p.coyoteT <= P.coyoteMs / 1000) {
+    // Ground jump: cancel any slide and restore the full standing box
+    // FIRST, or the turkey would stay sunk 24px into the ground and the
+    // landing check would cancel the jump at once.
+    p.sliding = false;
+    p.slideT = 0;
+    p.h = P.h;
+    p.y = GD3.GROUND_Y - P.h;
+    p.vy = P.jumpV;
+    p.grounded = false;
+    p.jumpsUsed = 1;
+    p.squash = -0.18;
+    GD3.AudioSys.jump();
+    return true;
   }
-  return state;
-}
-
-export function onEvent(state, fn) {
-  state.listeners.push(fn);
-}
-
-function emit(state, type, data) {
-  for (const fn of state.listeners) fn(type, data);
-}
-
-export function currentSpeed(state) {
-  const base = SPEED.base + SPEED.perStage * state.stage;
-  const slow = state.time < state.slowmoUntil ? SPEED.slowFactor : 1;
-  return base * slow;
-}
-
-function stageFor(distance) {
-  for (let i = STAGES.length - 1; i >= 0; i--) {
-    if (distance >= STAGES[i].from) return i;
+  if (p.jumpsUsed === 1) {
+    // Double jump: from the CURRENT height — never reset y to the ground
+    // here (that would teleport a mid-air turkey down onto the obstacle).
+    p.vy = P.doubleJumpV;
+    p.jumpsUsed = 2;
+    p.squash = -0.14;
+    GD3.AudioSys.jump();
+    return true;
   }
-  return 0;
-}
+  return false;
+};
 
-function addPopup(state, x, y, text, color) {
-  state.popups.push({ id: nextId++, x, y, text, color: color || '#fff', life: 1 });
-}
+GD3.startSlide = function (world) {
+  const p = world.player;
+  if (!p.grounded) return;
+  p.sliding = true;
+  p.slideT = GD3.CFG.player.slideMs / 1000;
+};
 
-function burst(state, x, y, color, count, speed) {
-  for (let i = 0; i < count; i++) {
-    const angle = state.random.range(0, Math.PI * 2);
-    const v = state.random.range(speed * 0.4, speed);
-    state.particles.push({
-      x, y, vx: Math.cos(angle) * v, vy: Math.sin(angle) * v - 60,
-      life: state.random.range(0.4, 0.9), maxLife: 0.9, size: state.random.range(3, 7), color,
+// --- hit / death ----------------------------------------------------------
+GD3.applyHit = function (world, causeType) {
+  const p = world.player;
+  if (p.invulnT > 0 || world.over) return;
+  world.hitsTaken++;
+  world.lastHitAt = world.elapsed;
+  if (world.shield) {
+    world.shield = false;
+    world.shieldsUsed++;
+    p.invulnT = GD3.CFG.player.invulnMs / 1000;
+    GD3.AudioSys.shield();
+    GD3.burst(world, p.x + 30, p.y + 20, '#ffd94d', 10);
+    return;
+  }
+  world.hearts--;
+  world.farmer = Math.min(100, world.farmer + GD3.CFG.farmer.perHit);
+  world.combo = 0;
+  p.invulnT = GD3.CFG.player.invulnMs / 1000;
+  p.squash = 0.25;
+  GD3.AudioSys.hit();
+  GD3.burst(world, p.x + 30, p.y + 20, '#ff5a4d', 14);
+  world.shake = 0.5;
+  if (world.hearts <= 0) GD3.endRun(world, 'hearts', causeType);
+  else if (world.farmer >= GD3.CFG.farmer.catchAt) GD3.endRun(world, 'farmer', causeType);
+};
+
+GD3.endRun = function (world, cause, obstacleType) {
+  world.over = true;
+  world.escaped = false;
+  world.death = {
+    cause,
+    obstacle: obstacleType || null,
+    distance: Math.floor(world.distance * 10) / 10,
+    stage: GD3.stageName(world.distance),
+    hitsTaken: world.hitsTaken,
+    heartsLeft: Math.max(0, world.hearts),
+    heartsPicked: world.heartsPicked,
+    slowmosUsed: world.slowmosUsed,
+    shieldsUsed: world.shieldsUsed,
+  };
+};
+
+GD3.burst = function (world, x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    world.particles.push({
+      x, y,
+      vx: GD3.range(world.rng, -160, 160),
+      vy: GD3.range(world.rng, -260, -40),
+      life: GD3.range(world.rng, 0.3, 0.7),
+      color, size: GD3.range(world.rng, 3, 7),
     });
   }
-}
+};
 
-function spawnObstacle(state, kind) {
-  const def = OBSTACLES[kind];
-  const x = VIEW.width + 80;
-  if (kind === 'knife') {
-    // Telegraph first: a marked spot on the ground, the knife falls later.
-    const targetX = x + 220;
-    state.obstacles.push({
-      id: nextId++, kind, x: targetX, y: -140, width: def.width, height: def.height,
-      state: 'telegraph', stateUntil: state.time + 0.6, vy: 0, targetX, stuckUntil: -100,
-    });
-    return;
-  }
-  const obstacle = {
-    id: nextId++, kind, x, y: GROUND_Y - def.height, width: def.width, height: def.height,
-    state: 'live', stateUntil: -100, vy: 0, targetX: x, stuckUntil: -100,
-  };
-  if (kind === 'line') {
-    // The bar hangs above the ground; only a slide passes under it.
-    obstacle.y = GROUND_Y - def.barY - def.height;
-    obstacle.height = def.height;
-  }
-  state.obstacles.push(obstacle);
-  if (kind === 'dog') emit(state, EVENT_BARK, {});
-}
+// --- fixed step -----------------------------------------------------------
+GD3.updateWorld = function (world, input, dt) {
+  if (world.over) return;
+  const CFG = GD3.CFG;
+  const P = CFG.player;
+  const p = world.player;
+  world.tick++;
+  world.elapsed += dt;
 
-function spawnPickup(state, kind, x, y) {
-  state.pickups.push({ id: nextId++, kind, x, y, taken: false, bob: state.random.range(0, 6) });
-}
+  // Speed + distance (slow-mo scales speed, not the clock).
+  world.speed = GD3.worldSpeed(world);
+  if (world.slowT > 0) world.slowT -= dt;
+  world.distance += (world.speed * dt) / GD3.PX_PER_METER;
+  world.score += world.speed * dt * 0.28; // ~10 pts per meter at base speed
 
-function maybeSpawnPickup(state) {
-  const now = state.time;
-  const speed = currentSpeed(state);
-  // Corn trails: a short arc of corn appears often, always reachable by a jump.
-  if (now - state.lastPickupAt > 2.2 && state.random.chance(0.5)) {
-    state.lastPickupAt = now;
-    const baseX = VIEW.width + 60;
-    const n = state.random.int(2, 3);
-    for (let i = 0; i < n; i++) {
-      spawnPickup(state, 'corn', baseX + i * 70, GROUND_Y - 92 - Math.sin((i / Math.max(1, n - 1)) * Math.PI) * 42);
-    }
-    return;
+  // Stage changes: +1 heart, banner, breather (3s into Night Forest).
+  const stage = GD3.stageOf(world);
+  if (stage !== world.stageIndex) {
+    world.stageIndex = stage;
+    world.stageClearAt = world.elapsed;
+    world.breatherT = stage === 3 ? CFG.breatherNightSec : CFG.breatherSec;
+    if (world.hearts < CFG.hearts.max) world.hearts++;
+    GD3.AudioSys.stage();
   }
-  if (state.stage >= 1 && now - state.lastPickupAt > 6 && state.random.chance(0.25)) {
-    state.lastPickupAt = now;
-    spawnPickup(state, 'pie', VIEW.width + 60, GROUND_Y - 150);
-  }
-  if (state.stage >= 2 && !state.shield && now - state.lastGravyAt > 22 && state.random.chance(0.3)) {
-    state.lastGravyAt = now;
-    spawnPickup(state, 'gravy', VIEW.width + 60, GROUND_Y - 150);
-  }
-  if (state.stage >= 2 && now - state.lastFeatherAt > 26 && state.random.chance(0.3)) {
-    state.lastFeatherAt = now;
-    spawnPickup(state, 'feather', VIEW.width + 60, GROUND_Y - 150);
-  }
-  if (state.hearts < 3 && now - state.lastHeartAt > 40 && state.random.chance(0.25)) {
-    state.lastHeartAt = now;
-    spawnPickup(state, 'heart', VIEW.width + 60, GROUND_Y - 150);
-  }
-}
+  if (world.breatherT > 0) world.breatherT -= dt;
 
-function playerBox(state) {
-  const p = state.player;
-  const height = p.sliding ? TURKEY.slideHeight : TURKEY.height;
-  // The box follows the turkey's real height: feet stay planted at
-  // p.y + TURKEY.height, so a jump lifts the box off the ground.
-  return { x: p.x + 6, y: p.y + TURKEY.height - height, width: p.width - 14, height };
-}
-
-function obstacleBox(o) {
-  if (o.kind === 'line') {
-    // The bar: only the bar itself hurts; sliding ducks under it.
-    return { x: o.x, y: o.y, width: o.width, height: o.height };
+  // Farmer retreats while running clean.
+  if (world.elapsed - world.lastHitAt > 1.5 && world.farmer > 0) {
+    world.farmer = Math.max(0, world.farmer - CFG.farmer.retreatPerSec * dt);
   }
-  return { x: o.x + 4, y: o.y, width: o.width - 8, height: o.height };
-}
 
-function overlaps(a, b) {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
-}
-
-function hitPlayer(state, obstacle) {
-  const now = state.time;
-  if (now < state.invulnerableUntil) return;
-  if (state.shield) {
-    state.shield = false;
-    state.invulnerableUntil = now + PHYSICS.invulnerableTime;
-    state.flash = 0.25;
-    emit(state, EVENT_SHIELD, { kind: obstacle.kind });
-    burst(state, state.player.x + 40, GROUND_Y - 60, '#ffd94d', 14, 220);
-    return;
+  // Combo decay.
+  if (world.comboT > 0) {
+    world.comboT -= dt;
+    if (world.comboT <= 0) world.combo = 0;
   }
-  state.hearts -= 1;
-  state.combo = 0;
-  state.multiplier = 1;
-  state.farmer = Math.min(100, state.farmer + FARMER.hitPush);
-  state.invulnerableUntil = now + PHYSICS.invulnerableTime;
-  state.shake = 0.35;
-  state.flash = 0.3;
-  emit(state, EVENT_HIT, { kind: obstacle.kind, hearts: state.hearts });
-  burst(state, state.player.x + 40, GROUND_Y - 60, '#ff5a4d', 16, 260);
-  if (state.hearts <= 0 || state.farmer >= FARMER.caughtAt) {
-    endRun(state, 'caught');
-  }
-}
 
-function collectPickup(state, pickup) {
-  const def = PICKUPS[pickup.kind];
-  state.combo += 1;
-  state.multiplier = state.combo >= COMBO.tripleAt ? 3 : state.combo >= COMBO.doubleAt ? 2 : 1;
-  const gained = def.score * state.multiplier;
-  state.score += gained;
-  addPopup(state, pickup.x, pickup.y - 20, `+${gained}`, pickup.kind === 'heart' ? '#ff6b81' : '#ffd94d');
-  if (pickup.kind === 'gravy') {
-    state.shield = true;
-    emit(state, EVENT_PICKUP, { kind: 'gravy', score: gained });
-  } else if (pickup.kind === 'feather') {
-    state.slowmoUntil = state.time + SPEED.slowSeconds;
-    emit(state, EVENT_SLOWMO, { score: gained });
-  } else if (pickup.kind === 'heart') {
-    state.hearts = Math.min(3, state.hearts + 1);
-    emit(state, EVENT_HEART, { score: gained, hearts: state.hearts });
-  } else {
-    emit(state, EVENT_PICKUP, { kind: pickup.kind, score: gained });
+  // --- player vertical physics (platformer feel core) ---
+  if (input.jump) {
+    p.bufferT = P.bufferMs / 1000;
+    GD3.tryJump(world);
+  } else if (p.bufferT > 0) {
+    p.bufferT -= dt;
+    if (p.grounded) GD3.tryJump(world);
   }
-  burst(state, pickup.x, pickup.y, '#ffd94d', 8, 160);
-}
-
-function endRun(state, cause) {
-  state.over = true;
-  state.cause = cause;
-  if (cause === 'escaped') {
-    state.escaped = true;
-    emit(state, EVENT_ESCAPED, { score: state.score, time: state.time });
-    for (let i = 0; i < 90; i++) {
-      state.particles.push({
-        x: state.random.range(0, VIEW.width), y: state.random.range(-40, 200),
-        vx: state.random.range(-30, 30), vy: state.random.range(60, 200),
-        life: state.random.range(1, 2.4), maxLife: 2.4, size: state.random.range(5, 10),
-        color: ['#ff5a4d', '#ffd94d', '#7ec8f7', '#8dff7a', '#ff9ad5'][i % 5],
-      });
-    }
-  } else {
-    emit(state, EVENT_CAUGHT, { score: state.score, distance: state.distance });
-  }
-}
-
-// One fixed 1/60 s step. `actions` is the drained input queue for this step.
-export function stepWorld(state, actions, slideHeld, dt) {
-  if (state.over) return;
-  const now = state.time + dt;
-  state.time = now;
-  const p = state.player;
-  const speed = currentSpeed(state);
-
-  // --- input: jump with coyote time + buffer, double jump in the air ---
-  for (const action of actions) {
-    if (action === 'jump') {
-      if (p.grounded || now < p.coyoteUntil) {
-        p.vy = PHYSICS.jumpVelocity;
-        p.grounded = false;
-        p.jumps = 1;
-        p.squash = -0.18;
-        state.gobbles += 1;
-        burst(state, p.x + 20, GROUND_Y - 10, '#d9c9a8', 6, 120);
-      } else if (p.jumps < 2) {
-        p.vy = PHYSICS.doubleJumpVelocity;
-        p.jumps = 2;
-        p.squash = -0.22;
-        burst(state, p.x + 32, p.y + 50, '#ffffff', 10, 160);
-      } else {
-        p.jumpBufferUntil = now + PHYSICS.jumpBuffer;
-      }
-    } else if (action === 'slide') {
-      if (p.grounded) {
-        p.sliding = true;
-        p.slideUntil = now + PHYSICS.slideTime;
-      }
-    }
-  }
-  if (slideHeld && p.grounded && !p.sliding) {
-    p.sliding = true;
-    p.slideUntil = now + PHYSICS.slideTime;
-  }
-  if (p.sliding && now >= p.slideUntil && !slideHeld) p.sliding = false;
-  if (p.sliding && !p.grounded) p.sliding = false;
-
-  // --- vertical physics ---
-  if (!p.grounded) {
-    p.vy += PHYSICS.gravity * dt;
-    p.y += p.vy * dt;
-    if (p.y >= GROUND_Y - TURKEY.height) {
-      p.y = GROUND_Y - TURKEY.height;
-      p.vy = 0;
-      p.grounded = true;
-      p.jumps = 0;
+  // Variable jump height: ONE cut on the release edge (platformer skill).
+  // A per-tick cut would eat the whole jump on a tap; a single 0.8x cut
+  // on release gives a ~123px tap hop (still clears every low obstacle)
+  // and a 192px held jump.
+  if (input.jumpReleased && p.vy < 0) p.vy *= P.jumpCut;
+  if (p.grounded) p.coyoteT = world.elapsed;
+  const g = p.vy > 0 ? P.gravityDown : P.gravityUp;
+  p.vy += g * dt;
+  p.y += p.vy * dt;
+  const floorY = GD3.GROUND_Y - p.h;
+  if (p.y >= floorY) {
+    if (!p.grounded && p.vy > 300) {
       p.squash = 0.16;
-      burst(state, p.x + 32, GROUND_Y - 6, '#d9c9a8', 8, 140);
-      if (now < p.jumpBufferUntil) {
-        p.vy = PHYSICS.jumpVelocity;
-        p.grounded = false;
-        p.jumps = 1;
-        p.jumpBufferUntil = -100;
-      }
+      GD3.AudioSys.land();
+      GD3.burst(world, p.x + 30, GD3.GROUND_Y, '#d9c49a', 5);
     }
+    p.y = floorY;
+    p.vy = 0;
+    p.grounded = true;
+    p.jumpsUsed = 0;
   } else {
-    p.coyoteUntil = now + PHYSICS.coyoteTime;
+    p.grounded = false;
   }
-  p.runPhase += dt * (speed / 28);
-  p.squash *= 0.88;
-  if (Math.abs(p.squash) < 0.01) p.squash = 0;
+  p.squash *= Math.max(0, 1 - dt * 8);
+  p.runPhase += dt * (p.grounded ? world.speed / 34 : 0);
 
-  // --- forward motion, distance and score trickle ---
-  const moved = speed * dt;
-  state.distance += moved * METERS_PER_PX;
-  state.score += moved * METERS_PER_PX * 2;
-  state.distanceSinceSpawn += moved;
-
-  // --- stage changes: a heart, a banner, and a 2 s breather with no obstacles ---
-  const stage = stageFor(state.distance);
-  if (stage !== state.stage) {
-    state.stage = stage;
-    state.stageClearAt = now;
-    state.breatherUntil = now + 2;
-    state.hearts = Math.min(3, state.hearts + 1);
-    addPopup(state, TURKEY_X + 30, 200, 'STAGE CLEAR  +1 ♥', '#8dff7a');
-    emit(state, EVENT_STAGE, { stage, name: STAGES[stage].name });
+  // Slide timing.
+  if (input.slide) GD3.startSlide(world);
+  if (p.sliding) {
+    p.slideT -= dt;
+    if (p.slideT <= 0) { p.sliding = false; p.h = P.h; p.y = GD3.GROUND_Y - P.h; }
+    else { p.h = P.slideH; p.y = GD3.GROUND_Y - P.slideH; }
   }
+  if (p.invulnT > 0) p.invulnT -= dt;
 
-  // --- spawning, guarded by the fairness rules ---
-  if (now > state.breatherUntil) {
-    const kind = state.guard.maybeSpawn(state.stage, now, now, state.obstacles, state.distanceSinceSpawn, speed);
-    if (kind) {
-      spawnObstacle(state, kind);
-      state.distanceSinceSpawn = 0;
+  // --- spawn director ---
+  GD3.maybeSpawn(world);
+
+  // --- move obstacles / pickups / knives left ---
+  const move = world.speed * dt;
+  for (const ob of world.obstacles) {
+    ob.x -= move;
+    const def = CFG.obstacles[ob.type];
+    if (def.approachPxS) ob.x -= def.approachPxS * dt;
+  }
+  for (const pk of world.pickups) pk.x -= move;
+  for (const k of world.knives) {
+    if (k.t > 0) { k.t -= dt; k.y = -40; } // telegraph: knife hovers, glints
+    else { k.vy += 5200 * dt; k.y += k.vy * dt; }
+  }
+  // Knives that land stick as jump obstacles.
+  for (let i = world.knives.length - 1; i >= 0; i--) {
+    const k = world.knives[i];
+    if (k.t <= 0 && k.y >= GD3.GROUND_Y - CFG.obstacles.knife.h) {
+      world.obstacles.push({
+        type: 'knife', x: k.targetX, y: GD3.GROUND_Y - CFG.obstacles.knife.h,
+        w: CFG.obstacles.knife.w, h: CFG.obstacles.knife.h, action: 'jump', passed: false,
+      });
+      world.knives.splice(i, 1);
     }
   }
-  maybeSpawnPickup(state);
-
-  // --- move everything left; knives telegraph, then fall, then stick ---
-  for (const o of state.obstacles) {
-    const extra = OBSTACLES[o.kind].extraSpeed || 0;
-    o.x -= (speed + extra) * dt;
-    if (o.kind === 'knife') {
-      if (o.state === 'telegraph' && now >= o.stateUntil) {
-        o.state = 'falling';
-        o.vy = 0;
-      } else if (o.state === 'falling') {
-        o.vy += 4200 * dt;
-        o.y += o.vy * dt;
-        if (o.y >= GROUND_Y - o.height) {
-          o.y = GROUND_Y - o.height;
-          o.state = 'stuck';
-          o.stuckUntil = now + 1.4;
-          burst(state, o.x + 15, GROUND_Y - 6, '#c9b18a', 8, 140);
-        }
-      } else if (o.state === 'stuck' && now >= o.stuckUntil) {
-        o.state = 'gone';
-      }
-    }
-  }
-  state.obstacles = state.obstacles.filter((o) => o.state !== 'gone' && o.x + o.width > -120);
-
-  for (const pk of state.pickups) {
-    pk.x -= speed * dt;
-    pk.bob += dt * 3;
-  }
-  state.pickups = state.pickups.filter((pk) => !pk.taken && pk.x > -60);
+  world.obstacles = world.obstacles.filter((ob) => ob.x + ob.w > -80);
+  world.pickups = world.pickups.filter((pk) => !pk.taken && pk.x > -40);
 
   // --- collisions ---
-  const box = playerBox(state);
-  for (const o of state.obstacles) {
-    if (o.state === 'telegraph') continue;
-    if (o.state === 'falling') {
-      // A falling knife only hurts if the turkey is under its marked spot.
-      if (o.x < box.x + box.width && o.x + o.width > box.x && o.y + o.height > box.y) {
-        hitPlayer(state, o);
-        o.state = 'gone';
-      }
-      continue;
+  const pb = {
+    x: p.x + p.w * 0.09, w: p.w * 0.82,
+    y: p.y + p.h * 0.1, h: p.h * 0.9,
+  };
+  for (const ob of world.obstacles) {
+    if (ob.passed) continue;
+    const def = CFG.obstacles[ob.type];
+    const hb = {
+      x: ob.x + ob.w * (1 - def.hit) / 2, w: ob.w * def.hit,
+      y: ob.y + ob.h * (1 - def.hit) / 2, h: ob.h * def.hit,
+    };
+    // Clothesline: only the bar hurts, and only a standing turkey touches it.
+    if (ob.type === 'clothesline' && p.sliding) continue;
+    if (pb.x < hb.x + hb.w && pb.x + pb.w > hb.x && pb.y < hb.y + hb.h && pb.y + pb.h > hb.y) {
+      if (ob.type === 'dog') GD3.AudioSys.bark();
+      GD3.applyHit(world, ob.type);
+      ob.passed = true; // one hit per obstacle, even with a shield
+      if (world.over) return;
+      break;
     }
-    if (!overlaps(box, obstacleBox(o))) continue;
-    if (o.kind === 'line' && p.sliding) continue;
-    if (o.kind === 'puddle' && (p.sliding || !p.grounded)) continue;
-    if (o.kind === 'hay' && p.sliding) continue;
-    if (o.kind === 'hay' && !p.grounded && box.y + box.height <= o.y + 6) continue;
-    if (!p.grounded && box.y + box.height <= o.y + 8 && (o.kind === 'fence' || o.kind === 'oven' || o.kind === 'pumpkin' || o.kind === 'dog' || o.kind === 'knife')) continue;
-    hitPlayer(state, o);
-    if (state.over) return;
-    // A live obstacle is consumed by the hit so one mistake costs one heart.
-    o.state = 'gone';
+    if (!ob.passed && ob.x + ob.w < p.x) {
+      ob.passed = true;
+      world.score += 15; // cleared it cleanly
+    }
   }
-  state.obstacles = state.obstacles.filter((o) => o.state !== 'gone');
 
-  for (const pk of state.pickups) {
+  // Pickups.
+  for (const pk of world.pickups) {
     if (pk.taken) continue;
-    const dx = pk.x - (box.x + box.width / 2);
-    const dy = pk.y - (box.y + box.height / 2);
-    if (dx * dx + dy * dy < (PICKUPS[pk.kind].radius + 44) * (PICKUPS[pk.kind].radius + 44)) {
+    const dx = (pk.x - (p.x + p.w / 2));
+    const dy = (pk.y - (p.y + p.h / 2));
+    if (Math.abs(dx) < 46 && Math.abs(dy) < 52) {
       pk.taken = true;
-      collectPickup(state, pk);
+      if (pk.type === 'corn' || pk.type === 'pie') {
+        world.combo++;
+        world.comboT = CFG.pickup.comboWindowSec;
+        const mult = world.combo >= 6 ? 3 : world.combo >= 3 ? 2 : 1;
+        world.score += (pk.type === 'corn' ? CFG.pickup.corn : CFG.pickup.pie) * mult;
+        GD3.AudioSys.pickup();
+        GD3.burst(world, pk.x, pk.y, '#ffd94d', 6);
+      } else if (pk.type === 'heart') {
+        if (world.hearts < CFG.hearts.max) world.hearts++;
+        world.heartsPicked++;
+        GD3.AudioSys.heart();
+      } else if (pk.type === 'gravy') {
+        world.shield = true;
+        GD3.AudioSys.shield();
+      } else if (pk.type === 'feather') {
+        world.slowT = CFG.speed.slowMs / 1000;
+        world.slowmosUsed++;
+        GD3.AudioSys.feather();
+      }
     }
   }
 
-  // --- the farmer: clean running pushes him back, hits pull him close ---
-  state.farmer = Math.max(0, Math.min(100, state.farmer + FARMER.cleanDrift * dt));
-  if (state.farmer >= FARMER.caughtAt) {
-    endRun(state, 'caught');
-    return;
-  }
-
-  // --- scenery drift, particles, popups ---
-  for (const c of state.clouds) {
-    c.x -= (c.speed + speed * 0.05) * dt;
-    if (c.x < -160) { c.x = VIEW.width + 80; c.y = state.random.range(40, 220); }
-  }
-  for (const b of state.birds) {
-    b.x -= (b.speed + speed * 0.12) * dt;
-    b.phase += dt * 6;
-    if (b.x < -40) { b.x = VIEW.width + 40; b.y = state.random.range(70, 200); }
-  }
-  for (const f of state.fireflies) {
-    f.phase += dt * f.speed * 2;
-    f.x -= speed * 0.08 * dt;
-    if (f.x < -10) f.x = VIEW.width + 10;
-  }
-  for (const pt of state.particles) {
+  // Particles.
+  for (let i = world.particles.length - 1; i >= 0; i--) {
+    const pt = world.particles[i];
+    pt.life -= dt;
     pt.x += pt.vx * dt;
     pt.y += pt.vy * dt;
-    pt.vy += 500 * dt;
-    pt.life -= dt;
+    pt.vy += 900 * dt;
+    if (pt.life <= 0) world.particles.splice(i, 1);
   }
-  state.particles = state.particles.filter((pt) => pt.life > 0);
-  for (const pop of state.popups) {
-    pop.y -= 42 * dt;
-    pop.life -= dt * 0.9;
-  }
-  state.popups = state.popups.filter((pop) => pop.life > 0);
-  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt);
-  if (state.flash > 0) state.flash = Math.max(0, state.flash - dt);
+  if (world.shake > 0) world.shake = Math.max(0, world.shake - dt * 1.4);
 
-  // --- the goal ---
-  if (state.distance >= GOAL_METERS) {
-    state.distance = GOAL_METERS;
-    endRun(state, 'escaped');
+  // Escape!
+  if (world.distance >= CFG.finishMeters) {
+    world.over = true;
+    world.escaped = true;
+    world.death = null;
   }
-}
-
-export function gradeFor(score, time) {
-  if (score >= 11000 && time <= 75) return 'S';
-  if (score >= 8500) return 'A';
-  if (score >= 6000) return 'B';
-  return 'C';
-}
+};

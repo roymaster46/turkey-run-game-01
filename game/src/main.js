@@ -1,34 +1,34 @@
-// Boot: ?shot=start|play|kitchen|end&seed=N stages one deterministic scene
-// and sets window.__shotReady for a screenshot; otherwise the game runs live.
-// ?seed=N fixes the run's pattern for replays and tests.
-import { BEST_KEY } from './config.js';
-import { createRandom } from './random.js';
-import { createAudio } from './audio.js';
-import { createInput } from './input.js';
-import { createRenderer } from './render.js';
-import { createGame, readBest } from './game.js';
-import { stageShot } from './shots.js';
+// Boot: parse ?shot= & ?seed=, create the game, expose the debug hooks.
+// Shot mode renders one staged still and sets window.__shotReady so the
+// screenshot client knows the frame is ready.
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+(function () {
+  const params = new URLSearchParams(window.location.search);
+  const seed = Number(params.get('seed') || 1) || 1;
+  const shot = params.get('shot') || null;
 
-const canvas = document.getElementById('game');
+  const canvas = document.getElementById('game');
+  GD3.Input.attach();
+  const game = GD3.createGame(canvas, { seed, shot });
 
-if (shot) {
-  // Staged scene: no loop, no input, two identical paints, then ready.
-  const renderer = createRenderer(canvas);
-  const { state, screen } = stageShot(shot, seed);
-  const best = Math.max(readBest(), Math.floor(state.score));
-  renderer.draw(state, screen, best, false);
-  renderer.draw(state, screen, best, false);
-  window.__shotReady = true;
-  window.__debug = { getWorld: () => state, getScreen: () => screen };
-} else {
-  const audio = createAudio();
-  const input = createInput(canvas, () => audio.unlock());
-  createGame(canvas, input, audio, createRandom(seed));
-}
+  // Debug API closes over `game`, so getWorld() always returns the CURRENT
+  // world (a restart replaces it) instead of a stale first-run object.
+  window.__debug = {
+    getWorld() { return game.world; },
+    getScreen() { return game.screen; },
+    autopilotAction(w) { return GD3.autopilotAction(w || game.world); },
+    getDeath() { return game.world.death; },
+    getSpawnLog() { return game.world.spawnLog; },
+  };
+  window.render_game_to_text = function () { return game.renderText(); };
+  window.advanceTime = function (ms) { game.advanceTime(ms); };
 
-export { BEST_KEY };
+  if (shot) {
+    const screen = game.screen === 'shot' ? (game.shotKind === 'start' ? 'title' : 'play') : game.screen;
+    GD3.render(game.ctx, game.world, screen, game.ui);
+    window.__shotReady = true;
+  } else {
+    game.lastT = performance.now();
+    requestAnimationFrame(game.frame);
+  }
+})();

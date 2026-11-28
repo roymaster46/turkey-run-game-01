@@ -1,14 +1,25 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gobble Dash 2 — The Great Turkey Escape</title>
-<link rel="stylesheet" href="./style.css">
+<title>Gobble Dash 3 — The Great Turkey Escape</title>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<canvas id="game" aria-label="Gobble Dash 2: a turkey runs from the farmer. Space jumps twice, Down slides."></canvas>
-<p id="status" role="status" aria-live="polite"></p>
-<script type="module" src="./src/main.js"></script>
+<main>
+  <canvas id="game" width="1280" height="800"></canvas>
+  <p class="hint">SPACE / click — jump (twice for a double jump) &nbsp;·&nbsp; DOWN — slide &nbsp;·&nbsp; P — pause &nbsp;·&nbsp; M — mute</p>
+</main>
+<script src="src/config.js"></script>
+<script src="src/random.js"></script>
+<script src="src/audio.js"></script>
+<script src="src/input.js"></script>
+<script src="src/fairness.js"></script>
+<script src="src/world.js"></script>
+<script src="src/render.js"></script>
+<script src="src/shots.js"></script>
+<script src="src/game.js"></script>
+<script src="src/main.js"></script>
 </body>
 </html>
