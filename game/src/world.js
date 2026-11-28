@@ -1,580 +1,383 @@
-// Gobble Dash 4 — the simulation. Pure deterministic world step: no DOM,
-// no rAF, no Math.random. The probe harness and the live loop both drive
-// GD3.updateWorld(w, input, dt) with dt = 1/60.
-//
-// v4 lever (V4-SPEC §2): knives join the gap contract.
-//   1. A knife may only start its telegraph when its arrival at the turkey
-//      is separated by ±1.0 s from every live obstacle's arrival.
-//   2. The spawn director also refuses to spawn a regular obstacle whose
-//      arrival would land within ±1.0 s of a live (telegraphing/falling)
-//      knife — otherwise a spawn during the telegraph would recreate the
-//      same trap from the other side. This is the second half of the
-//      contract; without it the knife-side check alone is not sufficient.
-//   3. Knife cooldown 9 s early (<500 m) / 10 s late; telegraph 0.8 s with
-//      a big "!" (44 px), a stronger ground shadow and a visible blade
-//      silhouette descending during the telegraph.
-window.GD3 = window.GD3 || {};
-(function (GD3) {
-  'use strict';
-
+// Gobble Dash 5 — the simulation. A deterministic side-scrolling runner:
+// the turkey runs at a fixed x while the world scrolls left. Every number
+// comes from GD3.CFG; every random choice comes from the world's seeded rng,
+// so the same seed always plays back the same run. The renderer never touches
+// this state except to read it; the fairness probe drives updateWorld directly.
+(function () {
+  var GD3 = window.GD3 || (window.GD3 = {});
   var CFG = GD3.CFG;
-  var GROUND_Y = GD3.GROUND_Y;
-  var KN = CFG.knife;
-  var KNIFE_TOP = GROUND_Y - GD3.OBSTACLES.knife.h; // 596, landed knife top
 
-  // Sound is a nicety: never let a missing or stubbed AudioSys break the sim.
-  function sfx(name) {
-    var A = GD3.AudioSys;
-    if (A && typeof A[name] === 'function') {
-      try { A[name](); } catch (e) { /* sound never breaks the game */ }
-    }
+  function hitBox(x, y, w, h, shrinkW, shrinkH) {
+    var ix = (1 - shrinkW) / 2, iy = (1 - shrinkH) / 2;
+    return { x: x + w * ix, y: y + h * iy, w: w * shrinkW, h: h * shrinkH };
+  }
+
+  function overlaps(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
   }
 
   function createWorld(seed) {
-    var rng = GD3.makeRng(seed);
+    var rng = GD3.makeRng(seed || 1);
+    var p = CFG.player;
     return {
-      seed: seed >>> 0,
-      rng: rng,
-      elapsed: 0,
-      distance: 0,
-      speed: CFG.baseSpeed,
+      seed: seed || 1, rng: rng,
+      over: false, escaped: false, death: null, grade: null,
+      distance: 0, elapsed: 0, speed: CFG.speed.base, score: 0,
+      hearts: CFG.hearts, hitsTaken: 0, farmer: 0, lastHitT: -99,
+      stageIndex: 0, bannerT: 0, bannerText: '',
+      breatherT: 0, graceT: CFG.grace, slowmoT: 0, invulnT: 0,
+      coyoteT: 0, bufferT: 0, slideCd: 0, trauma: 0,
+      combo: 1, comboCount: 0, comboT: 0, shield: false,
+      spawnT: 0, knifeCd: 4, pendingExtra: 0, prevJump: false, prevJumpReleased: false,
+      cleared: 0, collected: 0, particles: [],
       player: {
-        x: CFG.player.x, y: GROUND_Y - CFG.player.h,
-        w: CFG.player.w, h: CFG.player.h,
-        vy: 0, grounded: true, jumpsUsed: 0,
-        sliding: false, slideT: 0, squashT: 0,
+        x: p.x, y: CFG.view.groundY - p.h, w: p.w, h: p.h,
+        vy: 0, grounded: true, jumpsUsed: 0, sliding: false, slideT: 0
       },
-      hearts: CFG.heartsMax,
-      score: 0,
-      comboCount: 0,
-      comboT: 0,
-      farmer: 0,
-      timeSinceHit: 99,
-      invulnT: 0,
-      shield: false,
-      slowT: 0,
-      obstacles: [],
-      pickups: [],
-      knives: [],
-      particles: [],
-      stageIndex: 0,
-      bannerT: 0,
-      bannerText: '',
-      breatherT: 0,
-      graceT: CFG.graceS,
-      jumpBufT: 0,
-      coyoteT: 0,
-      over: false,
-      escaped: false,
-      death: null,
-      grade: null,
-      hitsTaken: 0,
-      spawnLog: [],
-      nextGapS: 0,
-      lastSpawnType: null,
-      knifeT: KN.firstDelayS,
-      _jumpDown: false, // previous tick's input.jump level (edge detection)
-      _jumpReleasedDown: false, // previous tick's input.jumpReleased level
-      shake: 0,
-      stats: { spawned: 0, knivesSpawned: 0, knivesSkipped: 0, pickups: 0 },
+      obstacles: [], knives: [], pickups: [], spawnLog: []
     };
   }
 
-  // Seconds for a knife to fall from its telegraph hover point to the ground.
-  function knifeFallSeconds() {
-    var dist = KNIFE_TOP - KN.fallStartY;
-    return Math.sqrt((2 * dist) / KN.fallG);
+  // Rightmost point of the rightmost obstacle: the gap is measured from the
+  // previous obstacle's right edge, so the clear space between two obstacles
+  // is the full gap, not the gap minus one obstacle width.
+  function rightmostX(w) {
+    var mx = -1e9;
+    for (var i = 0; i < w.obstacles.length; i++) {
+      var rx = w.obstacles[i].x + w.obstacles[i].w;
+      if (rx > mx) mx = rx;
+    }
+    return mx;
   }
 
-  // Time from now until a live knife reaches the turkey's front edge.
-  function knifeArrivalFromNow(w, k) {
-    var speed = w.speed;
-    var untilLand;
-    if (k.state === 'telegraph') {
-      untilLand = k.t + knifeFallSeconds();
-    } else {
-      // Falling: solve y + vy*t + g/2 t^2 = KNIFE_TOP.
-      var a = 0.5 * KN.fallG;
-      var b = k.vy;
-      var c = k.y - KNIFE_TOP;
-      var disc = b * b - 4 * a * c;
-      untilLand = disc <= 0 ? 0 : (-b + Math.sqrt(disc)) / (2 * a);
-      if (untilLand < 0) untilLand = 0;
-    }
-    return untilLand + (KN.targetX - CFG.turkeyFrontX) / speed;
+  function stageGap(w) {
+    var st = CFG.stages[w.stageIndex];
+    var g = st.gap * (1 + w.rng.next() * CFG.gaps.jitter) + w.pendingExtra;
+    w.pendingExtra = 0;
+    return g;
   }
 
-  function logSpawn(w, type, verdict) {
-    w.spawnLog.push({
-      type: type,
-      d: +w.distance.toFixed(1),
-      t: +w.elapsed.toFixed(2),
-      verdict: verdict,
-    });
-    if (w.spawnLog.length > 1000) w.spawnLog.shift();
+  function placePickup(w, beforeX) {
+    if (!w.rng.chance(CFG.pickups.chance)) return;
+    var r = w.rng.next();
+    var kind = 'corn', y = CFG.view.groundY - 26;
+    if (r < CFG.pickups.gravy) { kind = 'gravy'; y = CFG.view.groundY - 60; }
+    else if (r < CFG.pickups.gravy + CFG.pickups.feather && w.distance > CFG.pickups.featherAfterM) { kind = 'feather'; y = CFG.view.groundY - 90; }
+    else if (r < CFG.pickups.gravy + CFG.pickups.feather + CFG.pickups.heart && w.distance > CFG.pickups.heartAfterM) { kind = 'heart'; y = CFG.view.groundY - 60; }
+    else if (r < 0.35) { kind = 'pie'; y = CFG.view.groundY - 190; }
+    if (w.graceT > 0) { kind = 'corn'; y = CFG.view.groundY - 26; }
+    w.pickups.push({ kind: kind, x: beforeX, y: y, w: 28, h: 28, taken: false });
   }
 
-  // --- knives ---------------------------------------------------------------
+  function spawnObstacle(w) {
+    var st = CFG.stages[w.stageIndex];
+    var table = w.graceT > 0 ? ['fence'] : st.table;
+    var type = table[Math.floor(w.rng.next() * table.length)];
+    var def = CFG.obstacles[type];
+    var gap = stageGap(w);
+    var maxX = rightmostX(w);
+    var x = maxX < -1e8 ? CFG.view.w + 120 : maxX + gap * w.speed;
+    var ob = { type: type, x: x, y: CFG.view.groundY - def.h, w: def.w, h: def.h, action: def.action, passed: false, hit: false };
+    w.obstacles.push(ob);
+    w.spawnLog.push({ type: type, d: +w.distance.toFixed(1), t: +w.elapsed.toFixed(2) });
+    if (type === 'dog') w.pendingExtra += CFG.gaps.afterDog;
+    if (type === 'clothesline') w.pendingExtra += CFG.gaps.afterClothesline;
+    if (type === 'oven') w.pendingExtra += CFG.gaps.afterOven;
+    placePickup(w, x - 90 - w.rng.next() * 120);
+    w.spawnT = gap;
+  }
 
-  function tryKnife(w) {
-    var cd = w.distance < KN.lateDistanceM ? KN.cooldownEarlyS : KN.cooldownLateS;
-    w.knifeT = cd; // reset as if it had fired, whatever happens below
-    if (w.graceT > 0 || w.breatherT > 0 || w.distance >= CFG.homeStretchM || w.over) {
-      logSpawn(w, 'knife', 'skip-grace');
-      return;
-    }
-    if (w.rng() >= KN.chance) {
-      w.stats.knivesSkipped++;
-      logSpawn(w, 'knife', 'skip-chance');
-      return;
-    }
-    var speed = w.speed;
-    // Landing zone must be clear of other obstacles (±160 px) — evaluated
-    // where the obstacles WILL BE when the knife lands, not where they are
-    // now: an obstacle sitting in the zone at telegraph start has already
-    // moved ~520 px past it by landing time, so judging by current
-    // positions double-counts the same hazard the arrival check below
-    // already covers, and nearly eliminates knives altogether.
-    var tLand = KN.telegraphS + knifeFallSeconds();
+  function knifeArrivalOk(w) {
+    var k = CFG.knife;
+    var tLand = k.telegraph + k.fallTime;
+    var knifeArr = tLand + (k.teleX - 322) / w.speed;
     for (var i = 0; i < w.obstacles.length; i++) {
       var ob = w.obstacles[i];
-      var xAtLand = ob.x - (speed + GD3.extraSpeed(ob.type)) * tLand;
-      if (xAtLand + ob.w > KN.targetX - KN.zoneHalfPx && xAtLand < KN.targetX + KN.zoneHalfPx) {
-        w.stats.knivesSkipped++;
-        logSpawn(w, 'knife', 'skip-zone');
-        return;
-      }
+      if (ob.x + ob.w < 322) continue;
+      var obArr = (ob.x - 322) / w.speed;
+      if (Math.abs(knifeArr - obArr) < k.arrivalSep) return false;
     }
-    // Arrival separation: ±1.0 s from every live obstacle's arrival.
-    var kArr = tLand + (KN.targetX - CFG.turkeyFrontX) / speed;
     for (var j = 0; j < w.obstacles.length; j++) {
-      var o = w.obstacles[j];
-      if (o.x + o.w < CFG.turkeyFrontX) continue; // already passed
-      var oArr = (o.x - CFG.turkeyFrontX) / (speed + GD3.extraSpeed(o.type));
-      if (Math.abs(oArr - kArr) < KN.arrivalSepS) {
-        w.stats.knivesSkipped++;
-        logSpawn(w, 'knife', 'skip-arrival');
-        return;
-      }
+      var o2 = w.obstacles[j];
+      if (o2.x < k.teleX + k.clearZone && o2.x + o2.w > k.teleX - k.clearZone) return false;
     }
-    for (var k = 0; k < w.knives.length; k++) {
-      if (Math.abs(knifeArrivalFromNow(w, w.knives[k]) - kArr) < KN.arrivalSepS) {
-        w.stats.knivesSkipped++;
-        logSpawn(w, 'knife', 'skip-arrival');
-        return;
-      }
+    return true;
+  }
+
+  function tryKnife(w) {
+    var k = CFG.knife;
+    w.knifeCd = w.distance < 500 ? k.cooldownEarly : k.cooldownLate;
+    if (w.graceT > 0 || w.breatherT > 0 || w.distance > CFG.view.finishM - CFG.view.homeStretchM) return;
+    if (!w.rng.chance(k.chance)) return;
+    if (!knifeArrivalOk(w)) return;
+    w.knives.push({ x: k.teleX, y: -40, vy: 0, state: 'telegraph', t: 0, targetX: k.teleX });
+    GD3.AudioSys.warn();
+  }
+
+  function collectPickup(w, pk) {
+    pk.taken = true;
+    w.collected++;
+    var mult = w.combo;
+    if (pk.kind === 'corn') w.score += CFG.pickups.corn * mult;
+    else if (pk.kind === 'pie') w.score += CFG.pickups.pie * mult;
+    else if (pk.kind === 'gravy') { w.shield = true; GD3.AudioSys.shield(); }
+    else if (pk.kind === 'feather') { w.slowmoT = CFG.speed.slowmoTime; GD3.AudioSys.shield(); }
+    else if (pk.kind === 'heart') { w.hearts = Math.min(CFG.hearts, w.hearts + 1); GD3.AudioSys.pickup(3); }
+    if (pk.kind === 'corn' || pk.kind === 'pie') {
+      w.comboCount++;
+      w.comboT = CFG.pickups.comboWindow;
+      w.combo = w.comboCount >= CFG.pickups.combo3At ? 3 : (w.comboCount >= CFG.pickups.combo2At ? 2 : 1);
+      GD3.AudioSys.pickup(w.combo);
     }
-    w.knives.push({
-      type: 'knife', state: 'telegraph', t: KN.telegraphS,
-      targetX: KN.targetX, x: KN.targetX, y: -GD3.OBSTACLES.knife.h, vy: 0,
-    });
-    w.stats.knivesSpawned++;
-    logSpawn(w, 'knife', 'ok');
-  }
-
-  // Would a new obstacle of `type` spawning now arrive within ±1.0 s of a
-  // live knife? If so the spawn waits — the knife owns its arrival window.
-  function knifeBlocksSpawn(w, type) {
-    if (w.knives.length === 0) return false;
-    var speed = w.speed;
-    var oArr = (CFG.spawnX - CFG.turkeyFrontX) / (speed + GD3.extraSpeed(type));
-    for (var i = 0; i < w.knives.length; i++) {
-      if (Math.abs(knifeArrivalFromNow(w, w.knives[i]) - oArr) < KN.arrivalSepS) return true;
-    }
-    return false;
-  }
-
-  // --- spawning -------------------------------------------------------------
-
-  function rightmostX(w) {
-    var m = -Infinity;
-    for (var i = 0; i < w.obstacles.length; i++) {
-      if (w.obstacles[i].x > m) m = w.obstacles[i].x;
-    }
-    return m === -Infinity ? null : m;
-  }
-
-  function maybeSpawn(w) {
-    if (w.breatherT > 0 || w.distance >= CFG.homeStretchM) return;
-    var right = rightmostX(w);
-    var needPx = w.nextGapS * w.speed;
-    if (right !== null && CFG.spawnX - right < needPx) return;
-    var table = w.graceT > 0 ? GD3.GRACE_TABLE : GD3.SPAWN_TABLES[w.stageIndex];
-    var type = GD3.pick(w.rng, table);
-    if (knifeBlocksSpawn(w, type)) return; // wait for the knife window
-    var def = GD3.OBSTACLES[type];
-    w.obstacles.push({
-      type: type, x: CFG.spawnX, y: GROUND_Y - def.h,
-      w: def.w, h: def.h, action: def.action, passed: false, causedHit: false,
-    });
-    // Gap for the NEXT spawn: stage base + jitter, plus the extra the
-    // obstacle just spawned earns (dog / clothesline / oven).
-    var base = CFG.gapS[w.stageIndex];
-    var extra = CFG.extraGap[type] || 0;
-    w.nextGapS = base * (1 + w.rng() * CFG.gapJitter) + extra;
-    w.lastSpawnType = type;
-    w.stats.spawned++;
-    logSpawn(w, type, 'ok');
-    maybePickup(w, w.obstacles[w.obstacles.length - 1]);
-  }
-
-  function maybePickup(w, ob) {
-    if (w.rng() >= CFG.pickupChance) return;
-    var kind;
-    var r = w.rng();
-    if (w.graceT > 0) {
-      kind = 'corn';
-    } else if (r < 0.08) {
-      kind = 'gravy';
-    } else if (r < 0.15) {
-      kind = w.distance >= 300 ? 'feather' : 'pie';
-    } else if (r < 0.20) {
-      kind = w.distance >= 400 ? 'heart' : 'corn';
-    } else if (r < 0.38) {
-      kind = 'pie';
-    } else {
-      kind = 'corn';
-    }
-    w.pickups.push({
-      kind: kind,
-      x: ob.x + 140 + w.rng() * 180,
-      y: kind === 'pie' ? GROUND_Y - 170 : GROUND_Y - 16,
-      bob: w.rng() * Math.PI * 2,
-    });
-    w.stats.pickups++;
-  }
-
-  // --- player ---------------------------------------------------------------
-
-  function groundJump(w) {
-    var p = w.player;
-    p.vy = CFG.jumpV;
-    p.grounded = false;
-    p.jumpsUsed = 1;
-    p.coyoteT = 0;
-    if (p.sliding) {
-      p.sliding = false;
-      p.slideT = 0;
-      p.h = CFG.player.h;
-      p.y = GROUND_Y - p.h;
-    }
-    sfx('playJump');
-  }
-
-  function doubleJump(w) {
-    var p = w.player;
-    p.vy = CFG.doubleV; // from CURRENT height, never reset y
-    p.jumpsUsed = 2;
-    sfx('playDouble');
-  }
-
-  function startSlide(w) {
-    var p = w.player;
-    if (!p.grounded || p.sliding) return;
-    p.sliding = true;
-    p.slideT = CFG.slideS;
-    p.h = CFG.player.slideH;
-    p.y = GROUND_Y - p.h;
-  }
-
-  function die(w, cause) {
-    w.over = true;
-    w.escaped = false;
-    w.death = {
-      type: cause,
-      cause: cause,
-      distance: +w.distance.toFixed(1),
-      stage: GD3.stageName(w.distance),
-    };
-    sfx('playCaught');
-  }
-
-  function gradeFor(score, time) {
-    if (score >= 14000 && time < 95) return 'S';
-    if (score >= 12000) return 'A';
-    if (score >= 10000) return 'B';
-    return 'C';
   }
 
   function burst(w, x, y, n, colors) {
     for (var i = 0; i < n; i++) {
+      var a = w.rng.next() * Math.PI * 2, sp = 60 + w.rng.next() * 220;
       w.particles.push({
-        kind: 'dot',
-        x: x, y: y,
-        vx: (Math.random() - 0.5) * 360,
-        vy: -Math.random() * 320 - 40,
-        life: 0.5 + Math.random() * 0.5,
-        t: 0,
-        color: colors[(Math.random() * colors.length) | 0],
-        size: 3 + Math.random() * 5,
+        x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 80,
+        life: 0.5 + w.rng.next() * 0.5, max: 1, size: 3 + w.rng.next() * 5,
+        color: colors[Math.floor(w.rng.next() * colors.length)]
       });
     }
   }
 
-  // --- the step -------------------------------------------------------------
-
-  function updateWorld(w, input, dt) {
-    if (w.over) return;
-    input = input || {};
-    var p = w.player;
-
-    w.elapsed += dt;
-    w.speed = GD3.worldSpeed(w);
-
-    // Timers.
-    if (w.invulnT > 0) w.invulnT -= dt;
-    if (w.slowT > 0) w.slowT -= dt;
-    if (w.bannerT > 0) w.bannerT -= dt;
-    if (w.breatherT > 0) w.breatherT -= dt;
-    if (w.graceT > 0) w.graceT -= dt;
-    if (w.comboT > 0) { w.comboT -= dt; if (w.comboT <= 0) w.comboCount = 0; }
-    if (p.squashT > 0) p.squashT -= dt;
-    if (w.shake > 0) w.shake = Math.max(0, w.shake - dt * 2.2);
-    w.timeSinceHit += dt;
-    if (p.coyoteT > 0) p.coyoteT -= dt;
-
-    // Slide expiry restores the standing box.
-    if (p.sliding) {
-      p.slideT -= dt;
-      if (p.slideT <= 0) {
-        p.sliding = false;
-        p.h = CFG.player.h;
-        p.y = GROUND_Y - p.h;
-      }
-    }
-
-    // Input edges. input.jump is a LEVEL (key held down), so a jump only
-    // fires on its rising edge: a slow-reacting caller that repeats the
-    // same decision for several ticks (the P5/P7 probe policies decide
-    // every 6 ticks) must not burn the double jump on the tick right
-    // after the ground jump. The buffer is set on the edge too.
-    var jumpEdge = !!input.jump && !w._jumpDown;
-    w._jumpDown = !!input.jump;
-    if (jumpEdge) {
-      w.jumpBufT = CFG.bufferS;
-      if (!p.grounded && p.jumpsUsed === 1) {
-        doubleJump(w);
-        w.jumpBufT = 0;
-      }
-    }
-    // The velocity cut is also an edge: a slow-reacting caller repeats
-    // jumpReleased for several ticks, and cutting every tick would cripple
-    // the hop to a ~70 px stump the turkey lands on top of the fence with.
-    var releaseEdge = !!input.jumpReleased && !w._jumpReleasedDown;
-    w._jumpReleasedDown = !!input.jumpReleased;
-    if (releaseEdge && p.vy < 0) p.vy *= CFG.jumpCut;
-    if (w.jumpBufT > 0) {
-      w.jumpBufT -= dt;
-      if ((p.grounded || w.coyoteT > 0) && w.jumpBufT > 0) {
-        groundJump(w);
-        w.jumpBufT = 0;
-      }
-    }
-    if (input.slide) startSlide(w);
-
-    // Vertical physics: heavier gravity falling than rising.
-    p.vy += (p.vy < 0 ? CFG.gravRise : CFG.gravFall) * dt;
-    p.y += p.vy * dt;
-    if (p.y >= GROUND_Y - p.h) {
-      if (!p.grounded) p.squashT = 0.12;
-      p.y = GROUND_Y - p.h;
-      p.vy = 0;
-      p.grounded = true;
-      p.jumpsUsed = 0;
-      p.coyoteT = CFG.coyoteS;
-    } else {
-      p.grounded = false;
-    }
-
-    // Distance, stages, finish.
-    w.distance += (w.speed * dt) / CFG.pxPerMeter;
-    w.score += w.speed * dt * CFG.scorePerSecond;
-    var ns = GD3.stageIndexFor(w.distance);
-    if (ns > w.stageIndex) {
-      w.stageIndex = ns;
-      if (w.hearts < CFG.heartsMax) w.hearts++;
-      w.bannerT = 2;
-      w.bannerText = GD3.STAGES[ns].name.toUpperCase() + ' — STAGE CLEAR';
-      w.breatherT = ns === 3 ? 3 : 2;
-    }
-    if (w.distance >= CFG.finishM) {
-      w.over = true;
-      w.escaped = true;
-      w.grade = gradeFor(Math.floor(w.score), w.elapsed);
-      for (var ci = 0; ci < 90; ci++) {
-        w.particles.push({
-          kind: 'confetti',
-          x: 120 + Math.random() * 1040, y: -20 - Math.random() * 160,
-          vx: (Math.random() - 0.5) * 60, vy: 120 + Math.random() * 160,
-          life: 2.5 + Math.random(), t: 0,
-          color: ['#e74c3c', '#f1c40f', '#2ecc71', '#3498db', '#9b59b6'][(Math.random() * 5) | 0],
-          size: 5 + Math.random() * 6, rot: Math.random() * Math.PI,
-        });
-      }
-      sfx('playEscape');
+  function hitObstacle(w, ob) {
+    ob.hit = true;
+    if (w.shield) {
+      w.shield = false;
+      w.invulnT = 0.6;
+      GD3.AudioSys.shield();
+      burst(w, w.player.x + 31, w.player.y + 28, 10, ['#7fd4ff', '#ffffff']);
       return;
     }
-
-    // Knife timer, then the spawn director.
-    w.knifeT -= dt;
-    if (w.knifeT <= 0) tryKnife(w);
-    maybeSpawn(w);
-
-    // Knives: telegraph (blade silhouette descends), then a hard fall.
-    for (var ki = w.knives.length - 1; ki >= 0; ki--) {
-      var k = w.knives[ki];
-      if (k.state === 'telegraph') {
-        k.t -= dt;
-        var prog = 1 - Math.max(0, k.t) / KN.telegraphS;
-        k.y = -GD3.OBSTACLES.knife.h + prog * (KN.fallStartY + GD3.OBSTACLES.knife.h);
-        if (k.t <= 0) {
-          k.state = 'falling';
-          k.vy = 0;
-          k.y = KN.fallStartY;
-        }
-      } else {
-        k.vy += KN.fallG * dt;
-        k.y += k.vy * dt;
-        if (k.y >= KNIFE_TOP) {
-          w.knives.splice(ki, 1);
-          w.obstacles.push({
-            type: 'knife', x: k.targetX, y: KNIFE_TOP,
-            w: GD3.OBSTACLES.knife.w, h: GD3.OBSTACLES.knife.h,
-            action: 'jump', passed: false, causedHit: false,
-          });
-        }
-      }
-    }
-
-    // Obstacles move, clear, leave.
-    for (var oi = w.obstacles.length - 1; oi >= 0; oi--) {
-      var ob = w.obstacles[oi];
-      ob.x -= (w.speed + GD3.extraSpeed(ob.type)) * dt;
-      if (!ob.passed && ob.x + ob.w < p.x) {
-        ob.passed = true;
-        if (!ob.causedHit) w.score += CFG.scorePerClear;
-      }
-      if (ob.x + ob.w < -60) w.obstacles.splice(oi, 1);
-    }
-
-    // Pickups drift in, get magnet-collected.
-    var pcx = p.x + p.w / 2;
-    var pcy = p.y + p.h / 2;
-    for (var pi = w.pickups.length - 1; pi >= 0; pi--) {
-      var pk = w.pickups[pi];
-      pk.x -= w.speed * dt;
-      pk.bob += dt * 4;
-      if (pk.x < -40) { w.pickups.splice(pi, 1); continue; }
-      if (Math.abs(pk.x - pcx) < 46 && Math.abs(pk.y + Math.sin(pk.bob) * 4 - pcy) < 52) {
-        w.pickups.splice(pi, 1);
-        if (pk.kind === 'gravy') {
-          w.shield = true;
-        } else if (pk.kind === 'feather') {
-          w.slowT = CFG.slowS;
-        } else if (pk.kind === 'heart') {
-          if (w.hearts < CFG.heartsMax) w.hearts++;
-        } else {
-          if (w.comboT > 0) w.comboCount++;
-          else w.comboCount = 1;
-          w.comboT = 4;
-          var mult = w.comboCount >= 6 ? 3 : w.comboCount >= 3 ? 2 : 1;
-          w.score += (pk.kind === 'pie' ? 250 : 100) * mult;
-        }
-        sfx('playPickup');
-      }
-    }
-
-    // Collisions — forgiving boxes: player 82% w / 90% h, obstacle 82%.
-    if (w.invulnT <= 0) {
-      var px = p.x + p.w * 0.09, pw = p.w * 0.82;
-      var py = p.y + p.h * 0.05, ph = p.h * 0.90;
-      for (var ci2 = 0; ci2 < w.obstacles.length; ci2++) {
-        var o2 = w.obstacles[ci2];
-        var ox = o2.x + o2.w * 0.09, ow = o2.w * 0.82;
-        var oy = o2.y + o2.h * 0.09, oh = o2.h * 0.82;
-        if (px + pw <= ox || px >= ox + ow || py + ph <= oy || py >= oy + oh) continue;
-        if (o2.action === 'slide' && p.sliding) continue; // slides under it
-        o2.causedHit = true;
-        if (w.shield) {
-          w.shield = false;
-          w.invulnT = CFG.invulnS;
-          w.shake = 0.6;
-          sfx('playShield');
-        } else {
-          w.hearts--;
-          w.hitsTaken++;
-          w.farmer = Math.min(100, w.farmer + CFG.farmerHit);
-          w.comboCount = 0;
-          w.comboT = 0;
-          w.invulnT = CFG.invulnS;
-          w.timeSinceHit = 0;
-          w.shake = 1;
-          burst(w, pcx, pcy, 14, ['#e74c3c', '#f39c12', '#fff']);
-          sfx('playHit');
-          if (w.hearts <= 0) {
-            die(w, o2.type);
-            return;
-          }
-        }
-        break; // one hit per tick
-      }
-    }
-
-    // Farmer: retreats after 1.5 s clean, catches at 100%.
-    if (w.timeSinceHit > CFG.farmerCleanS && w.farmer > 0) {
-      w.farmer = Math.max(0, w.farmer - CFG.farmerRetreat * dt);
-    }
-    if (w.farmer >= 100) {
-      die(w, 'farmer');
-      return;
-    }
-
-    // Particles (visual only).
-    for (var qi = w.particles.length - 1; qi >= 0; qi--) {
-      var pt = w.particles[qi];
-      pt.t += dt;
-      pt.x += pt.vx * dt;
-      pt.y += pt.vy * dt;
-      if (pt.kind === 'confetti') pt.rot += dt * 3;
-      if (pt.t >= pt.life) w.particles.splice(qi, 1);
+    w.hearts--;
+    w.hitsTaken++;
+    w.farmer = Math.min(100, w.farmer + CFG.farmer.hitGain);
+    w.lastHitT = w.elapsed;
+    w.invulnT = CFG.player.invuln;
+    w.combo = 1; w.comboCount = 0; w.comboT = 0;
+    w.trauma = 0.6;
+    GD3.AudioSys.hit();
+    burst(w, w.player.x + 31, w.player.y + 28, 14, ['#ff5a4e', '#ffb347', '#ffffff']);
+    if (w.hearts <= 0) {
+      w.over = true; w.escaped = false; w.death = ob.type;
+      GD3.AudioSys.caught();
+    } else if (w.farmer >= CFG.farmer.catchAt) {
+      w.over = true; w.escaped = false; w.death = 'farmer';
+      GD3.AudioSys.caught();
     }
   }
 
-  // --- the reactive autopilot (fairness probe + live autoplay) ---------------
-  // Nearest obstacle ahead; slide if action=slide and front ≤230 and
-  // grounded; jump if action=jump and front ≤150 (oven 190, pumpkin 170,
-  // dog 160) and grounded; double jump if airborne, 1 jump used, vy > −100,
-  // front <130.
-  function autopilotAction(w) {
-    if (!w || w.over) return null;
-    var p = w.player;
-    var best = null;
-    var bestFront = 1e9;
-    for (var i = 0; i < w.obstacles.length; i++) {
+  function gradeFor(w) {
+    var s = Math.floor(w.score);
+    if (s >= CFG.score.gradeS && w.elapsed < CFG.score.gradeSTime) return 'S';
+    if (s >= CFG.score.gradeA) return 'A';
+    if (s >= CFG.score.gradeB) return 'B';
+    return 'C';
+  }
+
+  function updateWorld(w, input, dt) {
+    var p = CFG.player;
+    var i;
+    // Timers.
+    w.elapsed += dt;
+    if (w.slowmoT > 0) w.slowmoT -= dt;
+    if (w.invulnT > 0) w.invulnT -= dt;
+    if (w.comboT > 0) { w.comboT -= dt; if (w.comboT <= 0) { w.combo = 1; w.comboCount = 0; } }
+    if (w.bannerT > 0) w.bannerT -= dt;
+    if (w.trauma > 0) w.trauma = Math.max(0, w.trauma - dt * 1.4);
+    if (w.slideCd > 0) w.slideCd -= dt;
+    if (w.over) {
+      updateParticles(w, dt);
+      return;
+    }
+    if (w.graceT > 0) w.graceT -= dt;
+    if (w.breatherT > 0) w.breatherT -= dt;
+    if (w.elapsed - w.lastHitT > CFG.farmer.cleanDelay && w.farmer > 0) {
+      w.farmer = Math.max(0, w.farmer - CFG.farmer.retreatPerS * dt);
+    }
+    // Speed, distance, score.
+    w.speed = GD3.worldSpeed(w);
+    w.distance += (w.speed * dt) / CFG.view.pxPerM;
+    w.score += w.speed * dt * CFG.score.perSecond;
+    // Stage changes.
+    var si = GD3.stageIndex(w.distance);
+    if (si !== w.stageIndex && w.distance < CFG.view.finishM) {
+      w.stageIndex = si;
+      w.hearts = Math.min(CFG.hearts, w.hearts + 1);
+      w.bannerT = 2; w.bannerText = 'STAGE CLEAR — ' + CFG.stages[si].name.toUpperCase();
+      w.breatherT = si === 3 ? CFG.breather.night : CFG.breather.normal;
+      GD3.AudioSys.stage();
+    }
+    // Escape.
+    if (w.distance >= CFG.view.finishM) {
+      w.distance = CFG.view.finishM;
+      w.over = true; w.escaped = true; w.death = null;
+      w.grade = gradeFor(w);
+      GD3.AudioSys.escape();
+      burst(w, 640, 300, 80, ['#ffd23e', '#ff5a4e', '#7fd4ff', '#8dff6e', '#ff9de2']);
+      updateParticles(w, dt);
+      return;
+    }
+    var pl = w.player;
+    // Slow-mo stretches the player's own motion too: the jump arc is timed
+    // in the same slowed time as the world, so a jump still clears an
+    // obstacle that now takes twice as long to arrive. Without this, a
+    // distance-triggered jump would land right on the obstacle it meant to
+    // clear. The frozen numbers (jumpV, gravity) do not change — only the
+    // effective time step for the player's motion is scaled.
+    var pdt = dt * (w.slowmoT > 0 ? CFG.speed.slowmo : 1);
+    // Jump: a rising edge only. A held jump (the same press carried over
+    // several ticks) fires once — it must never burn the double jump on the
+    // tick after the ground jump. A release that arrives on the very tick a
+    // jump starts does not cut it: the cut is for letting go mid-flight.
+    var jumpedThisTick = false;
+    var jumpPressed = input.jump && !w.prevJump;
+    w.prevJump = input.jump;
+    if (jumpPressed) {
+      if (pl.sliding) { pl.sliding = false; pl.h = p.h; pl.y = CFG.view.groundY - p.h; }
+      if (pl.grounded || w.coyoteT > 0) {
+        pl.vy = p.jumpV; pl.grounded = false; pl.jumpsUsed = 1; w.coyoteT = 0; w.bufferT = 0;
+        jumpedThisTick = true;
+        GD3.AudioSys.jump();
+      } else if (pl.jumpsUsed === 1) {
+        pl.vy = p.doubleV; pl.jumpsUsed = 2;
+        jumpedThisTick = true;
+        GD3.AudioSys.doubleJump();
+      } else {
+        w.bufferT = p.buffer;
+      }
+    }
+    // The cut fires once per release (rising edge of the release flag): a
+    // held release must not cut the same jump again on every tick.
+    if (input.jumpReleased && !w.prevJumpReleased && !jumpedThisTick && pl.vy < 0) pl.vy *= p.jumpCut;
+    w.prevJumpReleased = input.jumpReleased;
+    // Slide: a fixed-length action, triggered while grounded.
+    if (input.slide && pl.grounded && !pl.sliding && w.slideCd <= 0) {
+      pl.sliding = true; pl.slideT = p.slideTime; pl.h = p.slideH;
+      pl.y = CFG.view.groundY - p.slideH;
+      GD3.AudioSys.slide();
+    }
+    if (pl.sliding) {
+      pl.slideT -= pdt;
+      if (pl.slideT <= 0) {
+        pl.sliding = false; pl.h = p.h; pl.y = CFG.view.groundY - p.h;
+        w.slideCd = 0.1;
+      }
+    }
+    // Vertical physics (semi-implicit Euler, fixed 1/60 steps).
+    var wasGrounded = pl.grounded;
+    if (!pl.grounded) {
+      var g = pl.vy < 0 ? p.gravityUp : p.gravityDown;
+      pl.vy += g * pdt;
+      pl.y += pl.vy * pdt;
+      if (pl.y + pl.h >= CFG.view.groundY) {
+        pl.y = CFG.view.groundY - pl.h; pl.vy = 0; pl.grounded = true; pl.jumpsUsed = 0;
+        if (w.bufferT > 0) {
+          w.bufferT = 0;
+          pl.vy = p.jumpV; pl.grounded = false; pl.jumpsUsed = 1;
+          GD3.AudioSys.jump();
+        } else {
+          GD3.AudioSys.land();
+        }
+      }
+      if (w.coyoteT > 0) w.coyoteT -= pdt;
+    } else {
+      w.coyoteT = p.coyote;
+      if (w.bufferT > 0) {
+        w.bufferT -= pdt;
+        if (w.bufferT <= 0) w.bufferT = 0;
+      }
+    }
+    if (wasGrounded && !pl.grounded) w.coyoteT = p.coyote;
+    // Spawn director.
+    if (w.breatherT <= 0 && w.distance < CFG.view.finishM - CFG.view.homeStretchM) {
+      w.spawnT -= dt;
+      if (w.spawnT <= 0) spawnObstacle(w);
+      w.knifeCd -= dt;
+      if (w.knifeCd <= 0) tryKnife(w);
+    }
+    // Scroll + update obstacles.
+    var dx = w.speed * dt;
+    for (i = w.obstacles.length - 1; i >= 0; i--) {
       var ob = w.obstacles[i];
-      var front = ob.x - (p.x + p.w * 0.5);
-      if (ob.x + ob.w < p.x - 10) continue;
-      if (front < bestFront) { bestFront = front; best = ob; }
+      ob.x -= dx;
+      if (ob.type === 'pumpkin') ob.x -= CFG.obstacles.pumpkin.roll * dt;
+      if (ob.type === 'dog') ob.x -= CFG.obstacles.dog.chase * dt;
+      if (ob.x + ob.w < -60) { w.obstacles.splice(i, 1); continue; }
+      if (!ob.passed && ob.x + ob.w < pl.x) {
+        ob.passed = true;
+        if (!ob.hit) { w.score += CFG.score.clearBonus; w.cleared++; }
+      }
     }
-    if (!best) return null;
-    var front2 = bestFront;
-    if (best.action === 'slide') {
-      if (p.grounded && front2 <= 230 && front2 > -30) return 'slide';
-      return null;
+    // Knives: telegraph, fall, land as jump obstacles.
+    for (i = w.knives.length - 1; i >= 0; i--) {
+      var kn = w.knives[i];
+      kn.t += dt;
+      if (kn.state === 'telegraph') {
+        kn.y = -40 + (kn.t / CFG.knife.telegraph) * 100;
+        if (kn.t >= CFG.knife.telegraph) { kn.state = 'falling'; kn.vy = 0; }
+      } else {
+        kn.vy += 5300 * dt;
+        kn.y += kn.vy * dt;
+        if (kn.y >= CFG.view.groundY - CFG.obstacles.knife.h) {
+          w.knives.splice(i, 1);
+          w.obstacles.push({ type: 'knife', x: kn.targetX, y: CFG.view.groundY - CFG.obstacles.knife.h, w: CFG.obstacles.knife.w, h: CFG.obstacles.knife.h, action: 'jump', passed: false, hit: false });
+        }
+      }
     }
-    var trigger = 150;
-    if (best.type === 'oven') trigger = 190;
-    else if (best.type === 'pumpkin') trigger = 170;
-    else if (best.type === 'dog') trigger = 160;
-    if (p.grounded && front2 <= trigger && front2 > -30) return 'jump';
-    if (!p.grounded && p.jumpsUsed === 1 && p.vy > -100 && front2 < 130 && front2 > -20) return 'jump';
-    return null;
+    // Pickups: scroll, magnet, collect.
+    var pcx = pl.x + pl.w / 2, pcy = pl.y + pl.h / 2;
+    for (i = w.pickups.length - 1; i >= 0; i--) {
+      var pk = w.pickups[i];
+      pk.x -= dx;
+      if (pk.x + pk.w < -60) { w.pickups.splice(i, 1); continue; }
+      var ddx = pcx - (pk.x + pk.w / 2), ddy = pcy - (pk.y + pk.h / 2);
+      if (Math.abs(ddx) < 120 && Math.abs(ddy) < 120) {
+        pk.x += Math.sign(ddx) * 400 * dt;
+        pk.y += Math.sign(ddy) * 400 * dt;
+      }
+      var pb = hitBox(pl.x, pl.y, pl.w, pl.h, p.hitW, p.hitH);
+      pb.x -= 6; pb.y -= 6; pb.w += 12; pb.h += 12;
+      if (!pk.taken && overlaps(pb, { x: pk.x, y: pk.y, w: pk.w, h: pk.h })) collectPickup(w, pk);
+      if (pk.taken) w.pickups.splice(i, 1);
+    }
+    // Collisions (forgiving boxes; clothesline only hits a standing turkey).
+    if (w.invulnT <= 0) {
+      var pb2 = hitBox(pl.x, pl.y, pl.w, pl.h, p.hitW, p.hitH);
+      for (i = 0; i < w.obstacles.length; i++) {
+        var o2 = w.obstacles[i];
+        if (o2.hit) continue;
+        if (o2.type === 'clothesline' && pl.sliding) continue;
+        var def = CFG.obstacles[o2.type];
+        var ob2 = hitBox(o2.x, o2.y, o2.w, o2.h, def.hit, 0.85);
+        if (o2.type === 'clothesline' && pb2.y + pb2.h < o2.y + 8) continue;
+        if (overlaps(pb2, ob2)) { hitObstacle(w, o2); break; }
+      }
+    }
+    // Dust while running on the ground.
+    if (pl.grounded && w.rng.chance(0.25)) {
+      w.particles.push({
+        x: pl.x + 8, y: CFG.view.groundY - 4, vx: -w.speed * 0.3, vy: -20 - w.rng.next() * 30,
+        life: 0.4, max: 0.4, size: 2 + w.rng.next() * 3, color: '#d8c9a3'
+      });
+    }
+    updateParticles(w, dt);
+  }
+
+  function updateParticles(w, dt) {
+    for (var i = w.particles.length - 1; i >= 0; i--) {
+      var pt = w.particles[i];
+      pt.life -= dt;
+      if (pt.life <= 0) { w.particles.splice(i, 1); continue; }
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vy += 300 * dt;
+    }
   }
 
   GD3.createWorld = createWorld;
   GD3.updateWorld = updateWorld;
-  GD3.autopilotAction = autopilotAction;
-  GD3.knifeFallSeconds = knifeFallSeconds;
-  GD3.knifeArrivalFromNow = knifeArrivalFromNow;
   GD3.gradeFor = gradeFor;
-})(window.GD3);
+})();

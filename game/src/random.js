@@ -1,36 +1,30 @@
-// Gobble Dash 4 — seeded RNG helpers (deterministic per seed).
-// Every random choice in the simulation goes through the world's own rng
-// stream, so a run with a given seed replays identically.
-window.GD3 = window.GD3 || {};
-(function (GD3) {
-  'use strict';
+// Gobble Dash 5 — seeded random numbers. One tiny deterministic generator
+// (mulberry32) so a world built from a seed plays back exactly the same way
+// every time: the fairness probe, the staged screenshots and the dossier all
+// depend on it. The renderer's star field uses its own fixed-seed instance.
+(function () {
+  var GD3 = window.GD3 || (window.GD3 = {});
 
-  // mulberry32: small, fast, deterministic PRNG.
-  function makeRng(seed) {
-    let a = (seed >>> 0) || 1;
+  function mulberry32(seed) {
+    var a = seed >>> 0;
     return function () {
-      a |= 0;
-      a = (a + 0x6d2b79f5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
       t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
   }
 
-  function pick(rng, list) {
-    return list[Math.floor(rng() * list.length)];
-  }
-
-  function range(rng, lo, hi) {
-    return lo + rng() * (hi - lo);
-  }
-
-  function chance(rng, p) {
-    return rng() < p;
+  function makeRng(seed) {
+    var next = mulberry32(seed * 2654435761 + 97);
+    return {
+      next: next,
+      range: function (lo, hi) { return lo + next() * (hi - lo); },
+      int: function (lo, hi) { return lo + Math.floor(next() * (hi - lo + 1)); },
+      pick: function (arr) { return arr[Math.floor(next() * arr.length)]; },
+      chance: function (p) { return next() < p; }
+    };
   }
 
   GD3.makeRng = makeRng;
-  GD3.pick = pick;
-  GD3.range = range;
-  GD3.chance = chance;
-})(window.GD3);
+})();

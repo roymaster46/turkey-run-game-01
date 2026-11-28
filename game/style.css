@@ -1,26 +1,65 @@
-/* Gobble Dash 4 — page chrome only. The game itself is drawn on canvas. */
+/* Gobble Dash 5 — the game owns the whole viewport. The canvas fills the
+   screen on every device; on a phone the world is taller than it is wide, so
+   the renderer follows the turkey with a portrait camera and the HUD is drawn
+   on top of the canvas instead of inside the world. The two touch buttons
+   are HTML overlays: always on top, thumb-sized, and they never scroll. */
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
-body {
-  background: #1a1210;
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-family: system-ui, -apple-system, sans-serif;
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #1a2b1a;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: none;
 }
-main { text-align: center; padding: 12px; }
-canvas {
+#wrap {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+#game {
   display: block;
-  width: min(1280px, 96vw);
-  height: auto;
-  background: #ffe9b8;
-  border-radius: 10px;
-  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.55);
+  width: 100%;
+  height: 100%;
+  touch-action: none;
 }
-.hint {
-  color: #cbb89a;
-  font-size: 14px;
-  margin: 10px 0 0;
-  letter-spacing: 0.02em;
+#btn-pause, #btn-slide {
+  position: absolute;
+  z-index: 10;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  background: rgba(0, 0, 0, 0.45);
+  color: #ffffff;
+  font-weight: 700;
+  border-radius: 12px;
+  cursor: pointer;
+  display: none;
+}
+/* Touch devices only: the buttons appear when the game is actually touchable. */
+@media (pointer: coarse) {
+  #btn-pause, #btn-slide { display: block; }
+}
+#btn-pause {
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  width: 52px;
+  height: 52px;
+  font-size: 20px;
+  line-height: 1;
+}
+#btn-slide {
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(56px, env(safe-area-inset-bottom));
+  width: 104px;
+  height: 64px;
+  font-size: 20px;
+  letter-spacing: 1px;
+}
+#btn-slide:active, #btn-pause:active {
+  background: rgba(255, 210, 62, 0.55);
 }

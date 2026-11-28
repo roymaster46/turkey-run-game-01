@@ -1,1 +1,1 @@
-{"private":true,"type":"module"}
+{"name":"gobble-dash-5","private":true,"scripts":{"start":"node main.ts"},"type":"module","version":"1.0.0"}

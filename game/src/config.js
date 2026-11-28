@@ -1,132 +1,73 @@
-// Gobble Dash 4 — all tuning constants in one place.
-// Numbers are the design (see V4-SPEC §3); the world, render and input
-// modules read them from here and nowhere else.
-window.GD3 = window.GD3 || {};
-(function (GD3) {
-  'use strict';
-
-  var GROUND_Y = 660;
+// Gobble Dash 5 — configuration. Every gameplay number lives here, in one
+// place, so the simulation (world.js) reads frozen values and the renderer
+// (render.js) reads the same stage palette. Nothing here changes at runtime.
+(function () {
+  var GD3 = window.GD3 || (window.GD3 = {});
 
   var CFG = {
-    groundY: GROUND_Y,
-    pxPerMeter: 34,
-    finishM: 1000,
-    homeStretchM: 950,
-    graceS: 12,
-    spawnX: 1300,
-
-    player: { x: 260, w: 62, h: 56, slideH: 32 },
-    // Turkey front edge (x + w) — the reference the knife contract uses.
-    turkeyFrontX: 322,
-
-    jumpV: -1000,
-    doubleV: -860,
-    gravRise: 2600,
-    gravFall: 4600,
-    jumpCut: 0.88,
-    coyoteS: 0.12,
-    bufferS: 0.15,
-    invulnS: 1.2,
-    // Slide must outlast a 100 px clothesline at Night speed: from the
-    // bot's slide trigger (front 230 px) the line needs ~0.67 s to clear
-    // the turkey (361 px at 505–540 px/s); 0.6 s stood the turkey up
-    // 0.07 s early, straight into the line's trailing edge (seed 4,
-    // 944.9 m — forensics). 0.75 s clears it with margin at every speed.
-    slideS: 0.75,
-
-    baseSpeed: 400,
-    speedPerM: 0.14,
-    speedMax: 540,
-    slowFactor: 0.55,
-    slowS: 3,
-
-    heartsMax: 3,
-    farmerHit: 8,
-    farmerRetreat: 6,
-    farmerCleanS: 1.5,
-
-    // Minimum travel-time gap between spawns, per stage (seconds).
-    gapS: [1.35, 1.28, 1.32, 1.38],
-    gapJitter: 0.35,
-    // Extra gap after a demanding obstacle (seconds).
-    extraGap: { dog: 0.25, clothesline: 0.2, oven: 0.15 },
-
-    // v4 knife fairness (see V4-SPEC §2).
-    knife: {
-      telegraphS: 0.8,
-      targetX: 880,
-      fallG: 4200,
-      fallStartY: 340,
-      cooldownEarlyS: 9,
-      cooldownLateS: 10,
-      lateDistanceM: 500,
-      chance: 0.5,
-      arrivalSepS: 1.0,
-      zoneHalfPx: 160,
-      firstDelayS: 12,
+    view: { w: 1280, h: 800, groundY: 660, pxPerM: 34, finishM: 1000, homeStretchM: 50 },
+    player: {
+      x: 260, w: 62, h: 56, slideH: 32, slideTime: 0.75,
+      jumpV: -1000, doubleV: -860, gravityUp: 2600, gravityDown: 4600,
+      jumpCut: 0.88, coyote: 0.12, buffer: 0.15, invuln: 1.2,
+      hitW: 0.82, hitH: 0.90
     },
-
-    pickupChance: 0.55,
-    scorePerSecond: 0.28,
-    scorePerClear: 15,
+    speed: { base: 400, perM: 0.14, cap: 540, slowmo: 0.55, slowmoTime: 3 },
+    hearts: 3,
+    farmer: { hitGain: 8, retreatPerS: 6, catchAt: 100, cleanDelay: 1.5 },
+    grace: 12,
+    breather: { normal: 2, night: 3 },
+    gaps: { jitter: 0.35, afterDog: 0.25, afterClothesline: 0.2, afterOven: 0.15, minActionSep: 1.2 },
+    knife: {
+      telegraph: 0.8, fallTime: 0.49, cooldownEarly: 9, cooldownLate: 10,
+      chance: 0.5, targetOffset: 620, arrivalSep: 1.0, clearZone: 160,
+      teleX: 880, warnW: 34
+    },
+    pickups: {
+      chance: 0.55, corn: 100, pie: 250, gravy: 0.08, feather: 0.07,
+      featherAfterM: 300, heart: 0.05, heartAfterM: 400,
+      magnetX: 46, magnetY: 52, comboWindow: 4, combo2At: 3, combo3At: 6
+    },
+    score: { perSecond: 0.28, clearBonus: 15, gradeS: 14000, gradeSTime: 95, gradeA: 12000, gradeB: 10000 },
+    obstacles: {
+      fence:       { w: 46,  h: 52, action: 'jump',  hit: 0.82 },
+      hay:         { w: 70,  h: 44, action: 'jump',  hit: 0.82 },
+      puddle:      { w: 90,  h: 18, action: 'jump',  hit: 0.82 },
+      oven:        { w: 80,  h: 96, action: 'jump',  hit: 0.82 },
+      pumpkin:     { w: 56,  h: 56, action: 'jump',  hit: 0.82, roll: 70 },
+      dog:         { w: 70,  h: 46, action: 'jump',  hit: 0.82, chase: 40 },
+      clothesline: { w: 100, h: 40, action: 'slide', hit: 0.82 },
+      knife:       { w: 26,  h: 64, action: 'jump',  hit: 0.82 }
+    },
+    stages: [
+      { name: 'Farmyard', from: 0,   to: 250, gap: 1.35, skyTop: '#ffe9b8', skyBot: '#ffd27a', ground: '#7fae4c', hill: '#6a9a3e', table: ['fence', 'fence', 'hay', 'puddle'] },
+      { name: 'Barn',     from: 250, to: 500, gap: 1.28, skyTop: '#f7c98d', skyBot: '#e8a35c', ground: '#a97b46', hill: '#8a5f33', table: ['fence', 'hay', 'hay', 'puddle', 'fence'] },
+      { name: 'Kitchen',  from: 500, to: 750, gap: 1.32, skyTop: '#f7d9a0', skyBot: '#eeb96a', ground: '#c98f4e', hill: '#a96f35', table: ['fence', 'hay', 'oven', 'pumpkin', 'dog'] },
+      { name: 'Night',    from: 750, to: 1000, gap: 1.38, skyTop: '#101a33', skyBot: '#1c2f52', ground: '#2c4632', hill: '#1d3323', table: ['fence', 'hay', 'pumpkin', 'dog', 'clothesline', 'oven'] }
+    ]
   };
 
-  var STAGES = [
-    { name: 'Farmyard', skyTop: '#ffe9b8', skyBot: '#ffd27a', ground: '#7fae4c', hill: '#6a9a3e', night: false },
-    { name: 'Barn', skyTop: '#f7c98d', skyBot: '#e8a35c', ground: '#a97b46', hill: '#8a5f33', night: false },
-    { name: 'Kitchen', skyTop: '#f7d9a0', skyBot: '#eeb96a', ground: '#c98f4e', hill: '#a96f35', night: false },
-    { name: 'Night Forest', skyTop: '#101a33', skyBot: '#1c2f52', ground: '#2c4632', hill: '#1d3323', night: true },
-  ];
-
-  // w/h in px, action the player must take, extra approach speed (px/s).
-  var OBSTACLES = {
-    fence: { w: 46, h: 52, action: 'jump', extra: 0 },
-    hay: { w: 70, h: 44, action: 'jump', extra: 0 },
-    puddle: { w: 90, h: 18, action: 'jump', extra: 0 },
-    oven: { w: 80, h: 96, action: 'jump', extra: 0 },
-    pumpkin: { w: 56, h: 56, action: 'jump', extra: 70 },
-    dog: { w: 70, h: 46, action: 'jump', extra: 40 },
-    knife: { w: 26, h: 64, action: 'jump', extra: 0 },
-    clothesline: { w: 100, h: 40, action: 'slide', extra: 0 },
-  };
-
-  var SPAWN_TABLES = [
-    ['fence', 'fence', 'hay', 'puddle'],
-    ['fence', 'hay', 'hay', 'puddle', 'fence'],
-    ['fence', 'hay', 'oven', 'pumpkin', 'dog'],
-    ['fence', 'hay', 'pumpkin', 'dog', 'clothesline', 'oven'],
-  ];
-  var GRACE_TABLE = ['fence'];
-
-  function stageIndexFor(distance) {
-    if (distance < 250) return 0;
-    if (distance < 500) return 1;
-    if (distance < 750) return 2;
-    return 3;
-  }
-
-  function stageName(distance) {
-    return STAGES[stageIndexFor(distance)].name;
-  }
-
-  function worldSpeed(w) {
-    var base = Math.min(CFG.speedMax, CFG.baseSpeed + CFG.speedPerM * w.distance);
-    return w.slowT > 0 ? base * CFG.slowFactor : base;
-  }
-
-  function extraSpeed(type) {
-    var def = OBSTACLES[type];
-    return def ? def.extra : 0;
-  }
-
-  GD3.GROUND_Y = GROUND_Y;
   GD3.CFG = CFG;
-  GD3.STAGES = STAGES;
-  GD3.OBSTACLES = OBSTACLES;
-  GD3.SPAWN_TABLES = SPAWN_TABLES;
-  GD3.GRACE_TABLE = GRACE_TABLE;
-  GD3.stageIndexFor = stageIndexFor;
-  GD3.stageName = stageName;
-  GD3.worldSpeed = worldSpeed;
-  GD3.extraSpeed = extraSpeed;
-})(window.GD3);
+  GD3.WORLD_W = CFG.view.w;
+  GD3.WORLD_H = CFG.view.h;
+  GD3.GROUND_Y = CFG.view.groundY;
+  GD3.FINISH_M = CFG.view.finishM;
+
+  GD3.stageIndex = function (distance) {
+    for (var i = 0; i < CFG.stages.length; i++) {
+      if (distance < CFG.stages[i].to) return i;
+    }
+    return CFG.stages.length - 1;
+  };
+
+  GD3.stageName = function (distance) {
+    return CFG.stages[GD3.stageIndex(distance)].name;
+  };
+
+  GD3.worldSpeed = function (w) {
+    var s = CFG.speed.base + CFG.speed.perM * w.distance;
+    if (s > CFG.speed.cap) s = CFG.speed.cap;
+    if (w.slowmoT > 0) s *= CFG.speed.slowmo;
+    return s;
+  };
+})();

@@ -1,125 +1,64 @@
-// Gobble Dash 4 — staged stills for ?shot= (the repo screenshots).
-// Each shot builds a frozen world at the right moment and renders it once;
-// the page then sets window.__shotReady. No rAF loop runs in shot mode.
-//   start   — title screen
-//   play    — mid-run Barn (~320 m)
-//   kitchen — Kitchen with a knife telegraph + dog + oven (~610 m)
-//   end     — ESCAPED screen with confetti
-window.GD3 = window.GD3 || {};
-(function (GD3) {
-  'use strict';
+// Gobble Dash 5 — staged stills for screenshots. `?shot=` stages one
+// deterministic scene and the page signals `window.__shotReady` when it is
+// rendered: start = title, play = mid-run Barn, kitchen = knife telegraph
+// with a dog and an oven, end = ESCAPED with confetti, mobile = mid-run in a
+// portrait viewport. The staging advances a seeded world with the same
+// autopilot the fairness probe uses, so a still is reproducible.
+(function () {
+  var GD3 = window.GD3 || (window.GD3 = {});
 
-  var DT = 1 / 60;
-
-  function blankInput() {
-    return {
-      jump: false, slide: false, pause: false, mute: false,
-      restart: false, jumpHeld: false, jumpReleased: false,
-    };
+  function shotSpec() {
+    var q = new URLSearchParams(window.location.search);
+    var name = q.get('shot');
+    if (!name) return null;
+    var seed = parseInt(q.get('seed') || '1', 10);
+    if (!seed || seed < 0) seed = 1;
+    return { name: name, seed: seed };
   }
 
-  // Drive a world with the reactive autopilot until `until(w)` is true.
-  function simulate(w, until) {
-    var held = false;
-    var releaseAt = -1;
-    for (var tick = 0; tick < 60 * 220 && !w.over; tick++) {
-      if (until(w)) break;
-      var input = blankInput();
-      var a = GD3.autopilotAction(w);
-      if (a === 'jump' && !held) {
-        input.jump = true;
-        held = true;
-        releaseAt = tick; // tap: release on the same tick
-      } else if (a === 'slide') {
-        input.slide = true;
-      }
-      if (held && tick >= releaseAt) {
-        input.jumpReleased = true;
-        held = false;
-      }
-      input.jumpHeld = held;
-      GD3.updateWorld(w, input, DT);
+  function advanceWithAutopilot(w, autopilot, maxTicks, until) {
+    var dt = 1 / 60;
+    for (var tick = 0; tick < maxTicks && !w.over; tick++) {
+      if (until && until(w)) break;
+      var input = { jump: false, slide: false, pause: false, mute: false, restart: false, jumpHeld: false, jumpReleased: false };
+      var a = autopilot(w);
+      if (a === 'jump') { input.jump = true; input.jumpHeld = true; }
+      else if (a === 'slide') { input.slide = true; }
+      GD3.updateWorld(w, input, dt);
+      if (a === 'jump') input.jumpReleased = true;
     }
     return w;
   }
 
-  function buildShot(kind) {
-    var w;
-    if (kind === 'start') {
-      w = GD3.createWorld(1);
+  function stageShot(w, autopilot, spec) {
+    var dt = 1 / 60;
+    if (spec.name === 'start') {
       return { screen: 'title', world: w };
     }
-    if (kind === 'play') {
-      w = GD3.createWorld(1);
-      simulate(w, function (x) { return x.distance >= 320; });
-      // Stage the scene so the still always shows the chase: a fence and
-      // a hay bale ahead, a corn pickup in the gap before them.
-      w.obstacles.length = 0;
-      w.pickups.length = 0;
-      w.knives.length = 0;
-      w.distance = 320;
-      w.stageIndex = 1;
-      w.breatherT = 0;
-      w.obstacles.push({
-        type: 'fence', x: 980, y: GD3.GROUND_Y - 52,
-        w: 46, h: 52, action: 'jump', passed: false, causedHit: false,
-      });
-      w.obstacles.push({
-        type: 'hay', x: 1140, y: GD3.GROUND_Y - 44,
-        w: 70, h: 44, action: 'jump', passed: false, causedHit: false,
-      });
-      w.pickups.push({ kind: 'corn', x: 700, y: GD3.GROUND_Y - 16, bob: 0 });
+    if (spec.name === 'play' || spec.name === 'mobile') {
+      advanceWithAutopilot(w, autopilot, 60 * 30, function (ww) { return ww.distance >= 320; });
       return { screen: 'play', world: w };
     }
-    if (kind === 'kitchen') {
-      w = GD3.createWorld(1);
-      simulate(w, function (x) { return x.distance >= 610; });
-      // Stage the exact scene: oven + dog + a knife mid-telegraph.
-      w.obstacles.length = 0;
-      w.pickups.length = 0;
-      w.knives.length = 0;
-      w.distance = 610;
-      w.stageIndex = 2;
-      w.breatherT = 0;
-      w.obstacles.push({
-        type: 'oven', x: 1010, y: GD3.GROUND_Y - 96,
-        w: 80, h: 96, action: 'jump', passed: false, causedHit: false,
-      });
-      w.obstacles.push({
-        type: 'dog', x: 1170, y: GD3.GROUND_Y - 46,
-        w: 70, h: 46, action: 'jump', passed: false, causedHit: false,
-      });
-      w.knives.push({
-        type: 'knife', state: 'telegraph', t: 0.45,
-        targetX: 880, x: 880,
-        y: -64 + (1 - 0.45 / 0.8) * (340 + 64), vy: 0,
-      });
+    if (spec.name === 'kitchen') {
+      w.distance = 520; w.stageIndex = 2; w.speed = GD3.worldSpeed(w);
+      w.breatherT = 999;
+      w.obstacles.push({ type: 'oven', x: 900, y: GD3.GROUND_Y - 96, w: 80, h: 96, action: 'jump', passed: false, hit: false });
+      w.obstacles.push({ type: 'dog', x: 1150, y: GD3.GROUND_Y - 46, w: 70, h: 46, action: 'jump', passed: false, hit: false });
+      w.knives.push({ x: 880, y: 10, vy: 0, state: 'telegraph', t: 0.4, targetX: 880 });
+      for (var i = 0; i < 3; i++) GD3.updateWorld(w, { jump: false, slide: false, pause: false, mute: false, restart: false, jumpHeld: false, jumpReleased: false }, dt);
       return { screen: 'play', world: w };
     }
-    if (kind === 'end') {
-      w = GD3.createWorld(1);
-      simulate(w, function (x) { return x.over; });
-      if (!w.escaped) {
-        // Fallback: force an escaped ending rather than a caught one.
-        w.over = true;
-        w.escaped = true;
-        w.grade = GD3.gradeFor(Math.floor(w.score), w.elapsed);
-        w.distance = 1000;
-      }
-      // The still is frozen, so pull the confetti into the frame.
-      for (var i = 0; i < w.particles.length; i++) {
-        var pt = w.particles[i];
-        if (pt.kind === 'confetti') {
-          pt.x = 80 + ((i * 137) % 1120);
-          pt.y = 40 + ((i * 89) % 460);
-          pt.t = 0;
-        }
+    if (spec.name === 'end') {
+      advanceWithAutopilot(w, autopilot, 60 * 130, function (ww) { return ww.over && ww.escaped; });
+      if (!w.over) {
+        w.distance = 999;
+        advanceWithAutopilot(w, autopilot, 60 * 10, function (ww) { return ww.over; });
       }
       return { screen: 'over', world: w };
     }
-    w = GD3.createWorld(1);
     return { screen: 'title', world: w };
   }
 
-  GD3.buildShot = buildShot;
-})(window.GD3);
+  GD3.shotSpec = shotSpec;
+  GD3.stageShot = stageShot;
+})();
